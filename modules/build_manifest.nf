@@ -31,6 +31,25 @@ process BUILD_MANIFEST {
   def genomePathsEsc = shellQuote(genomePathsText)
   def ffnFilesText = ffn_files.collect { path -> path.toString() }.join('\n') + '\n'
   def ffnFilesEsc = shellQuote(ffnFilesText)
+  def cloud = workflow.profile.tokenize(',').contains('awsbatch')
+  def publishedPrefix = shellQuote(params.outdir.replaceAll('/+$', '') + '/build/prodigal')
+  def publishLocators = cloud ? """
+  python - '${publishedPrefix}' <<'PY'
+import csv
+import sys
+from pathlib import Path
+
+with open('build/tethys/manifest.tsv', newline='') as source:
+    rows = list(csv.reader(source, delimiter='\\t'))
+if len(rows) != len(Path('genome_paths.list').read_text().splitlines()):
+    raise ValueError('Missing staged CDS for a genome in the cloud manifest')
+with open('build/tethys/manifest.tsv', 'w', newline='') as target:
+    writer = csv.writer(target, delimiter='\\t')
+    for row in rows:
+        row[2] = f"{sys.argv[1]}/{row[0]}.ffn"
+        writer.writerow(row)
+PY
+  """ : ''
   """
   set -euo pipefail
   mkdir -p build/tethys
@@ -54,5 +73,6 @@ PY
     --prodigal_dir build/prodigal \
     --ffn_files_list ffn_files.list \
     -o build/tethys/manifest.tsv
+  ${publishLocators}
   """
 }

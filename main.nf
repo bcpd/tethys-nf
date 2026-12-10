@@ -21,7 +21,7 @@ include { MERGE_ARTIFACTS      } from './modules/merge_artifacts.nf'
 params {
   mode: String = 'all'
   genomes_dir: String? = null
-  samplesheet: Path? = null
+  samplesheet: String? = null
   reads: String? = null
   outdir: String = 'results'
   threads: Integer = 8
@@ -55,20 +55,28 @@ def requireNonEmptyItems(items, label) {
   return items
 }
 
+def pathLocator(path) {
+  return path.scheme == 'file' ? path.toAbsolutePath().toString() : path.toUriString()
+}
+
 def resolveSamplesheetFile(samplesheet, rawValue, columnName) {
   def text = rawValue?.toString()?.trim()
   if( !text ) {
     throw new IllegalArgumentException("Samplesheet column '${columnName}' is missing or empty")
   }
 
-  def direct = file(text)
-  if( direct.isFile() ) {
-    return direct
+  if( samplesheet.scheme == 'file' || text.startsWith('s3://') ) {
+    def direct = file(text)
+    if( direct.isFile() ) {
+      return direct
+    }
   }
 
-  def fromSheet = file("${samplesheet.parent}/${text}")
-  if( fromSheet.isFile() ) {
-    return fromSheet
+  if( !text.contains('://') && !text.startsWith('/') ) {
+    def fromSheet = samplesheet.parent.resolve(text).normalize()
+    if( fromSheet.isFile() ) {
+      return fromSheet
+    }
   }
 
   throw new IllegalArgumentException("Samplesheet ${columnName} path not found: '${text}'")
@@ -145,7 +153,7 @@ def loadSampleReads(samplesheet, readsPattern, runMode) {
     throw new IllegalArgumentException("Provide either --samplesheet or deprecated --reads when running in mode '${runMode}', not both.")
   }
   if( samplesheet ) {
-    return loadSamplesheet(samplesheet)
+    return loadSamplesheet(file(samplesheet, checkIfExists: true))
   }
   if( readsPattern ) {
     return loadReadGlob(readsPattern)
@@ -173,7 +181,7 @@ workflow build_phase {
       .toSortedList { left, right -> left.toString() <=> right.toString() }
       .map { files -> requireNonEmptyItems(files, "--genomes_dir '${genomes_dir}' did not contain any uncompressed .fna, .fa, or .fasta files") }
     genomePaths = genomeFiles
-      .map { files -> files.collect { genome -> genome.toAbsolutePath().toString() } }
+      .map { files -> files.collect { genome -> pathLocator(genome) } }
     genomes = genomeFiles
       .flatMap { files -> files }
 
@@ -194,8 +202,8 @@ workflow build_phase {
 
     annotations = CONCAT_KOFAM(kofamFiles)
     manifest = BUILD_MANIFEST(genomePaths, ffnFiles, clusters)
-    preprocess = TETHYS_PREPROCESS(manifest, annotations)
-    index = TETHYS_INDEX(preprocess, channel.value(pathway_db))
+    preprocess = TETHYS_PREPROCESS(manifest, annotations, ffnFiles)
+    index = TETHYS_INDEX(preprocess, genomeFiles, channel.value(pathway_db ? file(pathway_db, checkIfExists: true) : null))
 
     if( !skip_checkm2 ) {
       checkm2Db = VERIFY_CHECKM2_DB(channel.value(checkm2_db))
@@ -217,7 +225,7 @@ workflow profile_phase {
   main:
     // Nextflow hashes a directory input without checking the files inside it.
     index_revision = index_dir.map { index ->
-      files("${index}/**", type: 'file', hidden: true)
+      files("${pathLocator(index)}/**", type: 'file', hidden: true)
         .collect { entry -> "${index.relativize(entry)}\t${java.nio.file.Files.size(entry)}\t${entry.lastModified()}".toString() }
         .sort()
     }
