@@ -1,0 +1,28 @@
+# Build with --platform linux/amd64 and BASE_IMAGE naming the frozen local base.
+# Use --iidfile outside the checkout to record the derivative identity.
+ARG BASE_IMAGE
+FROM ${BASE_IMAGE} AS aws_cli
+USER root
+ARG AWS_CLI_VERSION=2.17.65
+RUN test "$(dpkg --print-architecture)" = amd64 \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl unzip \
+    && curl -fsSL "https://awscli.amazonaws.com/awscli-exe-linux-x86_64-${AWS_CLI_VERSION}.zip" -o /tmp/aws.zip \
+    && unzip -q /tmp/aws.zip -d /tmp \
+    && /tmp/aws/install --install-dir /opt/aws-cli
+
+FROM ${BASE_IMAGE}
+ARG BASE_IMAGE
+LABEL org.opencontainers.image.base.name="${BASE_IMAGE}"
+USER root
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends bash ca-certificates coreutils findutils grep gzip procps tar \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=aws_cli /opt/aws-cli /opt/aws-cli
+RUN ln -s /opt/aws-cli/v2/current/bin/aws /usr/local/bin/aws && aws --version
+COPY bin/*.py /opt/tethys/bin/
+COPY tethys/*.py /opt/tethys/tethys/
+RUN mkdir -p /opt/tethys/inventory \
+    && micromamba list -n base --json > /opt/tethys/inventory/conda.json \
+    && python -m pip list --format=json > /opt/tethys/inventory/pip.json
+USER ${MAMBA_USER}
