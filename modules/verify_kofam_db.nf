@@ -11,11 +11,46 @@ process VERIFY_KOFAM_DB {
 
   input:
   kofam_param: String?
+  profiles_archive: Path?
+  ko_list: Path?
 
   output:
   db_dir: String = task.ext.verified_dir
 
   script:
+  if( profiles_archive && ko_list ) {
+    def profilesHash = env('TETHYS_KOFAM_PROFILES_SHA256') ?: ''
+    def listHash = env('TETHYS_KOFAM_KO_LIST_SHA256') ?: ''
+    if( !([profilesHash, listHash].every { value -> value ==~ /[0-9a-fA-F]{64}/ }) ) {
+      throw new IllegalArgumentException('Supply the frozen TETHYS_KOFAM_PROFILES_SHA256 and TETHYS_KOFAM_KO_LIST_SHA256')
+    }
+    task.ext.verified_dir = 'kofam'
+    return """
+    set -euo pipefail
+    printf '%s  profiles.tar.gz\\n%s  ko_list\\n' '${profilesHash}' '${listHash}' | sha256sum -c -
+    tar -xzf profiles.tar.gz
+    python <<'PY'
+from itertools import islice
+from pathlib import Path
+import subprocess
+
+with Path('ko_list').open(encoding='utf-8') as handle:
+    if handle.readline().split()[:1] != ['knum'] or not handle.readline().strip():
+        raise ValueError('Invalid or empty plaintext ko_list')
+
+profiles = list(islice(Path('profiles').rglob('*.hmm'), 500))
+if len(profiles) < 500:
+    raise ValueError('Frozen release contains fewer than 500 HMMs')
+for path in profiles:
+    with path.open('rb') as handle:
+        header = handle.read(4096)
+    if b'HMMER3' not in header[:12] or 0 in header:
+        raise ValueError(f'Invalid HMM: {path}')
+    subprocess.run(['hmmstat', path], stdout=subprocess.DEVNULL, check=True)
+PY
+    """
+  }
+
   def dbDir = (kofam_param ?: "${projectDir}/databases/kofam").toString()
   def dbDirEsc = shellQuote(dbDir)
   def downloaderEsc = shellQuote("${projectDir}/bin/tethys-download-kofam-db.py")

@@ -11,11 +11,25 @@ process VERIFY_CHECKM2_DB {
 
   input:
   checkm2_param: String?
+  dmnd: Path?
 
   output:
   db_dir: String = task.ext.verified_dir
 
   script:
+  if( dmnd ) {
+    def expected = env('TETHYS_CHECKM2_SHA256') ?: ''
+    if( !(expected ==~ /[0-9a-fA-F]{64}/) ) {
+      throw new IllegalArgumentException('TETHYS_CHECKM2_SHA256 must identify the frozen .dmnd')
+    }
+    task.ext.verified_dir = dmnd.name
+    return """
+    set -euo pipefail
+    test -s '${shellQuote(dmnd)}'
+    printf '%s  %s\\n' '${expected}' '${shellQuote(dmnd)}' | sha256sum -c -
+    """.stripIndent()
+  }
+
   def dbDir = file(checkm2_param ?: (env('CHECKM2DB') ?: "${projectDir}/databases/checkm2")).toString()
   def dbDirEsc = shellQuote(dbDir)
   task.ext.verified_dir = dbDir

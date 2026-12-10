@@ -193,11 +193,15 @@ workflow build_phase {
     ffnFiles = ffn.toSortedList { left, right -> left.toString() <=> right.toString() }
     clusters = cluster_out.map { cluster -> cluster.clusters }
 
-    kofamDb = VERIFY_KOFAM_DB(channel.value(kofam_db))
+    cloud = workflow.profile.tokenize(',').contains('awsbatch')
+    kofamRelease = cloud ? file(kofam_db) : null
+    profilesArchive = channel.value(cloud ? kofamRelease.resolve('profiles.tar.gz') : null)
+    koList = channel.value(cloud ? kofamRelease.resolve('ko_list') : null)
+    kofamDb = VERIFY_KOFAM_DB(channel.value(kofam_db), profilesArchive, koList)
     kofamInput = faa
       .combine(kofamDb)
       .map { faa_file, db_dir -> tuple(faa_file, db_dir, annotation_backend) }
-    kofam_out = KOFAM_SCAN(kofamInput)
+    kofam_out = KOFAM_SCAN(kofamInput, profilesArchive, koList)
     kofamFiles = kofam_out.toSortedList { left, right -> left.toString() <=> right.toString() }
 
     annotations = CONCAT_KOFAM(kofamFiles)
@@ -206,9 +210,10 @@ workflow build_phase {
     index = TETHYS_INDEX(preprocess, genomeFiles, channel.value(pathway_db ? file(pathway_db, checkIfExists: true) : null))
 
     if( !skip_checkm2 ) {
-      checkm2Db = VERIFY_CHECKM2_DB(channel.value(checkm2_db))
+      dmnd = channel.value(cloud ? file(checkm2_db, checkIfExists: true, glob: false) : null)
+      checkm2Db = VERIFY_CHECKM2_DB(channel.value(checkm2_db), dmnd)
       checkm2Input = faaFiles.combine(checkm2Db)
-      CHECKM2(checkm2Input)
+      CHECKM2(checkm2Input, dmnd)
     } else {
       log.warn "[build_phase] Skipping CHECKM2 as requested (params.skip_checkm2=true)"
     }
