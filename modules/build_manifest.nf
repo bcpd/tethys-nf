@@ -45,7 +45,7 @@ with open('ffn_files.relative.list') as in_handle, open('ffn_files.list', 'w') a
     for line in in_handle:
         path = line.strip()
         if path:
-            out_handle.write(f"{Path(path).resolve()}\n")
+            out_handle.write(f"{Path(path).resolve()}\\n")
 PY
 
   python "${projectDir}/bin/tethys-build-manifest.py" \
