@@ -256,9 +256,112 @@ workflow merge_phase {
     MERGE_ARTIFACTS(tax_profiles, func_profiles, index_dir)
 }
 
+def requireS3(value, name) {
+  if( !(value && value.toString() ==~ /s3:\/\/[^\s\/]+\/[^\/].*/) ) {
+    throw new IllegalArgumentException("AWS Batch requires an s3://bucket/key or prefix for ${name}")
+  }
+}
+
+def checkBatchProcesses(runMode, building, profiling) {
+  def scopes = [:]
+  if( building ) {
+    scopes.build_phase = ['CLUSTER_SKANI', 'PRODIGAL_PYRO', 'VERIFY_KOFAM_DB', 'KOFAM_SCAN',
+                          'CONCAT_KOFAM', 'BUILD_MANIFEST', 'TETHYS_PREPROCESS', 'TETHYS_INDEX']
+    if( !params.skip_checkm2 ) {
+      scopes.build_phase.addAll(['VERIFY_CHECKM2_DB', 'CHECKM2'])
+    }
+  }
+  if( profiling ) {
+    scopes.profile_phase = ['PROFILE_TAX', 'PROFILE_FUNC']
+  }
+  if( profiling || runMode == 'merge' ) {
+    scopes.merge_phase = ['MERGE_ARTIFACTS']
+  }
+
+  // Use the pinned driver's selector precedence, including fully qualified overrides.
+  def settings = nextflow.Global.session.config
+  def memoryMiB = (env('TETHYS_AWS_REGISTERED_MEMORY_MIB') ?: '16384').toInteger()
+  scopes.each { scope, names ->
+    names.each { name ->
+      def labels = name in ['PRODIGAL_PYRO', 'MERGE_ARTIFACTS'] ? [] : [name]
+      def directives = new nextflow.script.ProcessConfig([label: labels])
+      new nextflow.script.dsl.ProcessConfigBuilder(directives)
+        .applyConfig(settings.process, name, name, "${scope}:${name}")
+      def request = directives.createTaskConfig()
+      def cpus = request.getCpus()
+      def memory = request.getMemory()?.toMega()
+      if( cpus < 1 || cpus > 8 || memory == null || memory < 1 || memory > memoryMiB || memory >= 32768 ) {
+        throw new IllegalArgumentException("${name} requests ${cpus} vCPU and ${memory} MiB outside the Batch queue capacity")
+      }
+      if( !(request.getContainer() ==~ /[0-9]{12}\.dkr\.ecr\.us-west-2\.amazonaws\.com\/[a-z0-9._\/-]+@sha256:[0-9a-f]{64}/) ) {
+        throw new IllegalArgumentException("${name} requires a private us-west-2 ECR image pinned by digest")
+      }
+    }
+  }
+  if( !settings.process.queue || !settings.aws.batch.jobRole ) {
+    throw new IllegalArgumentException('Set TETHYS_AWS_QUEUE and TETHYS_AWS_JOB_ROLE from stack outputs')
+  }
+}
+
+def checkBatchInputs(runMode) {
+  if( workflow.stubRun ) {
+    throw new IllegalArgumentException('AWS Batch refuses -stub-run in every mode')
+  }
+  if( workflow.profile != 'awsbatch' ) {
+    throw new IllegalArgumentException('Select the awsbatch profile on its own')
+  }
+  def building = runMode in ['build', 'all']
+  def profiling = runMode in ['profile', 'all']
+  requireS3(pathLocator(workflow.workDir), 'workDir (-w)')
+  requireS3(params.outdir, '--outdir')
+  if( building ) {
+    requireS3(params.genomes_dir, '--genomes_dir')
+    requireS3(params.kofam_db, '--kofam_db')
+    if( !params.skip_checkm2 ) {
+      requireS3(params.checkm2_db, '--checkm2_db')
+      if( !params.checkm2_db.endsWith('.dmnd') || params.checkm2_db.any { c -> '*?[]{}'.contains(c) } ) {
+        throw new IllegalArgumentException('--checkm2_db must name one frozen .dmnd object')
+      }
+    }
+    if( params.pathway_db ) {
+      requireS3(params.pathway_db, '--pathway_db')
+    }
+    def hashes = ['TETHYS_KOFAM_PROFILES_SHA256', 'TETHYS_KOFAM_KO_LIST_SHA256', 'TETHYS_PATHWAY_DB_SHA256']
+    if( !params.skip_checkm2 ) {
+      hashes.add('TETHYS_CHECKM2_SHA256')
+    }
+    hashes.each { key ->
+      if( !(env(key) ==~ /[0-9a-fA-F]{64}/) ) {
+        throw new IllegalArgumentException("Set ${key} from the frozen reference manifest")
+      }
+    }
+  }
+  if( profiling ) {
+    requireS3(params.samplesheet ?: params.reads, '--samplesheet or --reads')
+  }
+  if( runMode == 'profile' || (runMode == 'merge' && params.index_dir) ) {
+    requireS3(params.index_dir, '--index_dir')
+    if( !file(params.index_dir, glob: false).isDirectory() ) {
+      throw new IllegalArgumentException("Missing S3 index directory: ${params.index_dir}")
+    }
+  }
+  if( runMode == 'merge' ) {
+    ['tax', 'func'].each { branch ->
+      def root = file(params.outdir, glob: false).resolve("profile/${branch}")
+      if( !root.isDirectory() ) {
+        throw new IllegalArgumentException("Missing published S3 profile root: ${pathLocator(root)}")
+      }
+    }
+  }
+  checkBatchProcesses(runMode, building, profiling)
+}
+
 workflow {
   main:
     runMode = (params.mode ?: 'all').toString()
+    if( workflow.profile.tokenize(',').contains('awsbatch') ) {
+      checkBatchInputs(runMode)
+    }
 
     if( runMode == 'build' ) {
       genomesDir = requireParam(params.genomes_dir, 'genomes_dir', runMode).toString()
