@@ -2,6 +2,8 @@
 
 10–11 December 2026, America/Vancouver. Scope is the local preflight and the frozen golden comparison in [the Batch specification](02_aws_batch_spec.md). AWS API calls, CloudFormation deployments, and AWS charges for this run were zero. Images were built in Docker Desktop and were never pushed. Sections 5B–5E require separate owner authorization.
 
+**Stage 5A PASS. Layer 2 local equivalence FAIL under the frozen §6 limits.** Both golden runs pass all comparisons. The candidate completed the workflow and exceeded the TPM limit for one gene in `mock A`. Stage 5B is on hold.
+
 ## Revisions and runtime
 
 | Item | Recorded value |
@@ -99,4 +101,18 @@ Only Salmon fractional reads and TPM required wider bounds. Across all three sam
 
 The separate tagged PyKOfamSearch 2025.9.5 probe reproduced `KeyError: 'enzyme_commission'` against the frozen `ko_list` immediately after HMM loading. The main workflow runs use the specified KOfamScan backend. [PyKOfamSearch evidence](/Users/pedrodimitriu/tethys-aws-scratch/stage5a/runs/pykofam-local-check/console.log)
 
-Docker Desktop's prior memory allocation and stopped state were restored after the tagged runs. Local images, references, and both complete tagged outputs were preserved. AWS deployment remains outside this validation run. [Docker restoration log](/Users/pedrodimitriu/tethys-aws-scratch/stage5a/evidence/docker-capacity-restoration.log)
+### Local candidate comparison
+
+The candidate ran `-profile docker,mac --mode all --skip_checkm2 true` against the frozen inputs and tagged amd64 image digests. Session `5f24e2b8-770a-45ee-abab-8212453a747d` resumed after a driver interruption. Nextflow reused five completed tasks and completed the other twelve, including both full KOfam scans, with exit zero. The candidate published all 110 expected files, including all six NetCDFs. Its trace, sample mate hashes, staged index and genome-specific scan inputs passed. [Resumed command](/Users/pedrodimitriu/tethys-aws-scratch/stage5a/runs/candidate/resume.command.sh) · [Trace](/Users/pedrodimitriu/tethys-aws-scratch/stage5a/runs/candidate/resume.trace.tsv) · [Published inventory](/Users/pedrodimitriu/tethys-aws-scratch/stage5a/runs/candidate/published.sha256)
+
+**FAIL.** One gene in `mock A`, `NZ_CP084014.1_2286` in `GCF_020181455.1`, exceeded the TPM bound. Its value propagates to KOfam feature `K07460` and accounts for all five mismatching entries (three Parquets and two NetCDFs). The difference was present in Salmon's `quant.sf` before table generation or merging.
+
+| Run | Target length (bp) | Effective length | Estimated reads | TPM |
+|---|---:|---:|---:|---:|
+| `golden-retry` | 354 | 121.470 | 0.023 | 7.062071 |
+| `golden-repeat` | 354 | 121.582 | 0.024 | 7.227438 |
+| Candidate | 354 | 121.593 | 0.023 | 6.789625 |
+
+The candidate differed from the primary golden by 0.272446 TPM (3.86%). The limit at this cell was 0.183624 TPM. All sample read-mass and rank checks, Sylph fields, keys, discrete counts and binary matrices passed. The baseline-derived tolerance stayed fixed for this comparison. [Candidate comparison and staged-input evidence](/Users/pedrodimitriu/tethys-aws-scratch/stage5a/evidence/closeout/golden-retry-vs-candidate.json) · [Per-sample numeric measurements](/Users/pedrodimitriu/tethys-aws-scratch/stage5a/evidence/closeout/tethys-salmon-candidate.csv)
+
+With `.venv` active and all local gate inputs set, the full suite ran 53 tests. Fifty-one passed, the directory-equivalence test failed, and the paid AWS test was skipped. The standalone gated class returned the same failure and passed the frozen-fixture and trace tests. [Full offline suite with candidate](/Users/pedrodimitriu/tethys-aws-scratch/stage5a/evidence/closeout/full-offline-with-candidate.log) · [Gated tests](/Users/pedrodimitriu/tethys-aws-scratch/stage5a/evidence/closeout/candidate-gated-suite.log)
