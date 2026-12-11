@@ -1,8 +1,8 @@
-# Stage 5A and §§4/6 local validation
+# AWS Batch validation report
 
-10–11 December 2026, America/Vancouver. Scope is the local preflight and the frozen golden comparison in [the Batch specification](02_aws_batch_spec.md). AWS API calls, CloudFormation deployments, and AWS charges for this run were zero. Images were built in Docker Desktop and were never pushed. Sections 5B–5E require separate owner authorization.
+10–11 December 2026, America/Vancouver. The local preflight and frozen golden comparison in [the Batch specification](02_aws_batch_spec.md) used Docker Desktop and incurred no AWS calls or charges. The separate Stage 5B deployment is recorded [below](#stage-5b-deployment-checkpoint).
 
-**Stage 5A PASS. Layer 2 local equivalence PASS.** The saved candidate and all nine baseline comparisons passed under the owner-approved §6 hybrid Salmon limits. Verification reused the archived outputs. Stage 5B is on hold.
+**Stage 5A PASS. Layer 2 local equivalence PASS.** The saved candidate and all nine baseline comparisons passed under the owner-approved §6 hybrid Salmon limits. Verification reused the archived outputs. **Stage 5B paused before job submission** pending a regional Spot quota increase. Stages 5C–5E remain unauthorized.
 
 ## Revisions and runtime
 
@@ -24,7 +24,7 @@ The fixture, references, outputs and logs are under [the persistent Stage 5A dir
 
 ### Image IDs and amd64 manifests
 
-All digests below are SHA-256 values from the local OCI image store. The index digest is Docker's image ID for these multi-manifest images. The amd64 digest identifies the runnable platform manifest. The public `mambaorg/micromamba:1.5.10` amd64 parent was `008e06cd8432eb558faa4738a092f30b38dd8db3137a5dd3fca57374a790825b`. Private registry resolution remains pending publication. [Public parent manifest](/Users/pedrodimitriu/tethys-aws-scratch/stage5a/evidence/micromamba-source-manifest.json)
+All digests below are SHA-256 values from the local OCI image store. The index digest is Docker's image ID for these multi-manifest images. The amd64 digest identifies the runnable platform manifest. The public `mambaorg/micromamba:1.5.10` amd64 parent was `008e06cd8432eb558faa4738a092f30b38dd8db3137a5dd3fca57374a790825b`. [Public parent manifest](/Users/pedrodimitriu/tethys-aws-scratch/stage5a/evidence/micromamba-source-manifest.json)
 
 | Image | OCI index and local image ID | `linux/amd64` manifest |
 | --- | --- | --- |
@@ -138,3 +138,25 @@ The calibration used ten archived tagged runs and held the candidate out. Sub-on
 The candidate's maximum per-sample read-mass difference was 0.004 reads and its lowest Spearman correlation was 0.999996546. The formerly failing `mock A` gene differed by 0.272446 TPM, within the new 0.791297 TPM bound. All 110 recorded published checksums matched independently for each full run. [Archive verification](/Users/pedrodimitriu/tethys-aws-scratch/stage5a/evidence/closeout/hybrid/archive-integrity.log) · [Candidate comparison](/Users/pedrodimitriu/tethys-aws-scratch/stage5a/evidence/closeout/hybrid/gate-candidate.log) · [All gated logs](/Users/pedrodimitriu/tethys-aws-scratch/stage5a/evidence/closeout/hybrid)
 
 With `.venv` active, the full offline suite with the candidate gates enabled passed 52 tests. Across the ten standalone `GatedAcceptanceTests` runs, all 30 local tests passed. The live AWS test was the sole skip in each invocation. This verification made zero AWS calls and ran zero Docker pipelines. [Full offline suite](/Users/pedrodimitriu/tethys-aws-scratch/stage5a/evidence/closeout/hybrid/full-suite.log)
+
+## Stage 5B deployment checkpoint
+
+**11 December 2026 · PAUSED before submission.** AWS reported `CASE_OPENED` after both pushes for the owner-approved increase in the us-west-2 Standard Spot quota from 5 to 16 vCPUs. The applied limit remained 5. Neither allowed shape fits until at least 8 vCPUs are available. The Batch maximum remains 8. No job entered RUNNABLE. No Nextflow workflow ran and no fixture or reference data was uploaded.
+
+| Check | Evidence |
+| --- | --- |
+| CloudFormation | `CREATE_COMPLETE`. One valid queue linked to one managed Spot CE with `SPOT_PRICE_CAPACITY_OPTIMIZED`, minimum/initial/maximum 0/0/8, only `m6i.2xlarge` and `m6a.2xlarge`, and ECS AL2023. |
+| Network and storage | Four public default subnets, VPC DNS enabled, internet gateway route, no inbound security group rules, HTTPS egress, available S3 gateway endpoint, encrypted private bucket with public access blocked and 14-day log retention on the Batch log group. The launch template specifies encrypted 200 GiB gp3 on `/dev/xvda` with deletion on termination. Worker storage remains untested. |
+| Images | Tagged the two Stage 5A local image IDs above and pushed only their amd64 manifests to separate immutable private repositories without rebuilding. Each remote manifest hashed to the corresponding Stage 5A platform digest. Both hashed configuration blobs reported `linux/amd64` and matched the local filesystem layer lists. All 12 stack outputs, launch variables and digest pins are in `~/tethys-aws-scratch/stage5b/aws.env` with mode 0600. |
+| Retry simulation | The local `test_bounded_spot_retry_policy_retries_only_host_ec2_up_to_bound` passed. Live job definitions, overrides and attempt counts remain untested. |
+| Jobs and capacity | No Batch job IDs, no EC2 instance type observed, no ECS registration or remaining capacity measurements, 0 instance-minutes. [Cost ledger](06_cost_ledger.md) |
+| Cleanup | No canary objects found. The scoped shutdown script disabled the empty queue and returned success. The final queue state was `DISABLED / VALID`. The CE stayed enabled and valid with minimum and desired vCPUs at zero. |
+
+The shutdown log in `~/tethys-aws-scratch/stage5b/pause.log` records a 60-second wait between checks. Each poll enumerated SUBMITTED, PENDING, RUNNABLE, STARTING and RUNNING. No completed or failed jobs were present in the queue history either.
+
+| Poll start (UTC) | Active jobs | Desired vCPUs | ECS ACTIVE / DRAINING | EC2 pending / running | Worker volumes | Worker interfaces / public IPv4s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 23:45:55 | 0 | 0 | 0 / 0 | 0 / 0 | 0 | 0 / 0 |
+| 23:47:01 | 0 | 0 | 0 / 0 | 0 / 0 | 0 | 0 / 0 |
+
+**Remaining Stage 5B checks.** Confirm quota approval and applied capacity before re-enabling the queue. The stack task role currently allows writes only under work and results. The requested top-level `scratch-canary/` prefix needs scoped temporary list and object access for the task role. No temporary grant was applied. Both transport probes, live capacity and disk measurements, log delivery, recursive checksums, failure and timeout probes, live cancellation and termination, and post-worker drain verification remain open. Stage 5C requires separate owner authorization.
