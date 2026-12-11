@@ -86,7 +86,7 @@ HELPER_USING_PROCESSES = (
     "MERGE_ARTIFACTS",
 )
 
-# Exact 13-process resource contract at default T=8, K=2 (§3)
+# Active 11-process resource contract at default T=8, K=2 (§3)
 # (image_group, cpus, memory_mib, time_hours)
 AWS_PROCESS_CONTRACT: dict[str, tuple[str, int, int, int]] = {
     "CLUSTER_SKANI": ("build", 8, 8192, 12),
@@ -97,8 +97,6 @@ AWS_PROCESS_CONTRACT: dict[str, tuple[str, int, int, int]] = {
     "BUILD_MANIFEST": ("build", 1, 2048, 1),
     "TETHYS_PREPROCESS": ("tethys", 4, 8192, 4),
     "TETHYS_INDEX": ("tethys", 8, 16384, 24),
-    "VERIFY_CHECKM2_DB": ("checkm2", 1, 1024, 1),
-    "CHECKM2": ("checkm2", 1, 16384, 6),
     "PROFILE_TAX": ("tethys", 8, 8192, 4),
     "PROFILE_FUNC": ("tethys", 8, 12288, 6),
     "MERGE_ARTIFACTS": ("tethys", 4, 6144, 2),
@@ -534,9 +532,11 @@ class TraceRecord:
     exit_code: str
     task_id: str = ""
     native_id: str = ""
+    attempt: int | None = None
+    input_name: str = ""
 
 
-def parse_nextflow_trace(trace_text: str) -> list[TraceRecord]:
+def parse_nextflow_trace(trace_text: str, work_dir: Path | None = None) -> list[TraceRecord]:
     """Parse Nextflow `-with-trace` TSV rows into TraceRecord objects."""
     reader = csv.DictReader(trace_text.splitlines(), delimiter="\t")
     records: list[TraceRecord] = []
@@ -547,6 +547,13 @@ def parse_nextflow_trace(trace_text: str) -> list[TraceRecord]:
         match = re.match(r"^(?:.*:)?([A-Z0-9_]+)(?:\s+\((.*)\))?$", full_name)
         if not match:
             raise ValueError(f"Cannot parse process name from trace entry: {full_name!r}")
+        # Default traces omit attempt. The staged FAA identifies a scan across retries.
+        input_name = ""
+        task_hash = row.get("hash", "")
+        if work_dir and match.group(1) == "KOFAM_SCAN" and re.fullmatch(r"[0-9a-f]+/[0-9a-f]+", task_hash):
+            inputs = list(work_dir.glob(f"{task_hash}*/*.faa"))
+            if len(inputs) == 1:
+                input_name = inputs[0].name
         records.append(
             TraceRecord(
                 process=match.group(1),
@@ -556,6 +563,8 @@ def parse_nextflow_trace(trace_text: str) -> list[TraceRecord]:
                 exit_code=(row.get("exit") or "").strip(),
                 task_id=(row.get("task_id") or "").strip(),
                 native_id=(row.get("native_id") or "").strip(),
+                attempt=int(row["attempt"]) if row.get("attempt", "").isdigit() else None,
+                input_name=input_name,
             )
         )
     return records
@@ -572,12 +581,30 @@ def validate_trace_logical_tasks(
 ) -> list[str]:
     """Validate logical task counts, sample multiplicity, and cache states from a trace."""
     errors: list[str] = []
-    # Deduplicate retried attempts by logical full_name, keeping the final status seen.
-    final_by_logical: dict[str, TraceRecord] = {}
+    # Each success is a logical completion, even if several inputs share its tag.
+    # Consume a preceding failure only with retry evidence. Never erase a terminal failure.
+    final = []
+    failures = []
     for rec in records:
-        final_by_logical[rec.full_name] = rec
-
-    counts = Counter(rec.process for rec in final_by_logical.values())
+        for i, prev in enumerate(failures):
+            if prev.full_name != rec.full_name:
+                continue
+            if prev.input_name and rec.input_name and prev.input_name != rec.input_name:
+                continue
+            if rec.attempt is not None:
+                retry = rec.attempt == (prev.attempt or 1) + 1
+            else:
+                retry = (rec.process != "KOFAM_SCAN" or bool(rec.input_name and rec.input_name == prev.input_name)
+                         or bool(rec.task_id and rec.task_id == prev.task_id))
+            if retry:
+                failures.pop(i)
+                break
+        if rec.status == "FAILED":
+            failures.append(rec)
+        else:
+            final.append(rec)
+    final.extend(failures)
+    counts = Counter(rec.process for rec in final)
     expected = expected_logical_task_counts(
         mode,
         n_genomes=n_genomes,
@@ -594,14 +621,14 @@ def validate_trace_logical_tasks(
 
     if mode in {"profile", "all"}:
         for branch in ("PROFILE_TAX", "PROFILE_FUNC"):
-            seen_tags = sorted(rec.tag for rec in final_by_logical.values() if rec.process == branch)
+            seen_tags = sorted(rec.tag for rec in final if rec.process == branch)
             if seen_tags != sorted(expected_samples):
                 errors.append(
                     f"{branch} sample tags mismatch (possible channel exhaustion): "
                     f"got {seen_tags}, expected {sorted(expected_samples)}"
                 )
 
-    for rec in final_by_logical.values():
+    for rec in final:
         if expect_all_cached:
             if mode == "merge" and rec.process == "MERGE_ARTIFACTS":
                 if rec.status != "COMPLETED":
@@ -1098,9 +1125,30 @@ def parse_fasta_records(path: Path) -> list[tuple[str, str]]:
 
 
 def compare_fasta_files(golden: Path, candidate: Path, report: ComparisonReport, label: str) -> None:
-    """Compare FASTA files ignoring line wrapping while preserving full headers and multiplicities."""
-    g_recs = Counter(parse_fasta_records(golden))
-    c_recs = Counter(parse_fasta_records(candidate))
+    """Compare Pyrodigal records by stable key, coordinates, attributes, sequence and multiplicity."""
+    def records(path: Path):
+        rows = Counter()
+        contigs = {}
+        for header, sequence in parse_fasta_records(path):
+            # Example: NZ_CP084021.1_2 # 1843 # 2286 # 1 # ID=2_2;partial=00;...
+            match = re.match(r"^(\S+)_([0-9]+) # [0-9]+ # [0-9]+ # -?1 # ID=([0-9]+)_\2;", header)
+            if match:
+                contig, _, number = match.groups()
+                if contigs.setdefault(contig, number) != number:
+                    report.mismatches.append(f"{label}: inconsistent Pyrodigal ID prefix for {contig}")
+                header = header[:match.start(3)] + contig + header[match.end(3):]
+            rows[header, sequence] += 1
+        if len(set(contigs.values())) != len(contigs):
+            report.mismatches.append(f"{label}: Pyrodigal ID prefix shared by multiple contigs")
+        return rows, contigs
+
+    g_recs, g_contigs = records(golden)
+    c_recs, c_contigs = records(candidate)
+    if set(g_contigs.values()) != set(c_contigs.values()):
+        report.mismatches.append(f"{label}: Pyrodigal ID prefixes are not a permutation")
+    for contig in sorted(g_contigs.keys() & c_contigs.keys()):
+        if g_contigs[contig] != c_contigs[contig]:
+            report.normalized_fields.append(f"{label}[{contig}].ID prefix: {g_contigs[contig]} -> {c_contigs[contig]}")
     if g_recs != c_recs:
         report.mismatches.append(
             f"{label}: FASTA record mismatch (golden_total={sum(g_recs.values())}, "
@@ -1264,6 +1312,13 @@ def compare_manifest_tsv(
                     return []
                 asm_id = _resolve_locator(cols[1], asm_map, report, f"{label}[{side}].assembly")
                 cds_id = _resolve_locator(cols[2], cds_map, report, f"{label}[{side}].cds")
+                # Bind the manifest locator to the raw, per-run producer checksum.
+                # Full record equivalence for that same genome is checked in build/prodigal.
+                published = path.parents[1] / "prodigal" / (cols[0] + ".ffn")
+                digest = sha256_file(published) if published.is_file() else None
+                if digest is None or cds_id not in {digest, f"{cols[0]}:{digest}"}:
+                    report.mismatches.append(f"{label}[{side}]: CDS checksum mismatch for {cols[0]}")
+                cds_id = cols[0]
                 if len(cols) == 4:
                     rows.append((cols[0], asm_id, cds_id, cols[3]))
                 else:
@@ -1361,9 +1416,7 @@ def compare_preprocess_directory(
                 report.mismatches.append(f"build/tethys/preprocess/{opt_name}: ID multisets differ")
 
     # 5. md5hashes.json self-consistency + key inventory
-    for side, directory in (("golden", golden_dir), ("candidate", candidate_dir)):
-        if (directory / "md5hashes.json").is_file():
-            validate_md5hashes_json(directory, report, f"build/tethys/preprocess[{side}]")
+    compare_md5_inventories(golden_dir, candidate_dir, report)
 
 
 def validate_md5hashes_json(directory: Path, report: ComparisonReport, label: str) -> set[str]:
@@ -1373,22 +1426,26 @@ def validate_md5hashes_json(directory: Path, report: ComparisonReport, label: st
     normalized_keys: set[str] = set()
     for raw_key, expected_md5 in data.items():
         p = Path(raw_key)
-        if p.is_absolute():
-            # PyExeggutor may store relative or absolute paths; normalize to relative inside directory.
-            try:
-                rel = p.relative_to(directory.resolve())
-            except ValueError:
-                # Fallback: match suffix relative to directory name
-                parts = p.parts
-                if directory.name in parts:
-                    idx = len(parts) - 1 - parts[::-1].index(directory.name)
-                    rel = Path(*parts[idx + 1 :])
-                else:
-                    report.mismatches.append(f"{label}/md5hashes.json: cannot resolve key {raw_key!r}")
-                    continue
+        prefix = Path("build", "tethys", directory.name)
+        if ".." in p.parts:
+            report.mismatches.append(f"{label}/md5hashes.json: invalid path {raw_key!r}")
+            continue
+        if p.is_relative_to(directory.resolve()):
+            rel = p.relative_to(directory.resolve())
+        elif p.is_absolute():
+            # Absolute producer paths may refer to the task rather than the published copy.
+            locations = [i for i in range(len(p.parts)) if p.parts[i:i + 3] == prefix.parts]
+            if len(locations) != 1:
+                report.mismatches.append(f"{label}/md5hashes.json: cannot resolve key {raw_key!r}")
+                continue
+            rel = Path(*p.parts[locations[0] + 3:])
+        elif p.is_relative_to(prefix):
+            rel = p.relative_to(prefix)
         else:
             rel = p
         target = directory / rel
+        if rel.as_posix() in normalized_keys:
+            report.mismatches.append(f"{label}/md5hashes.json: duplicate normalized key {rel}")
         normalized_keys.add(rel.as_posix())
         if rel.as_posix() != raw_key:
             report.normalized_fields.append(f"{label}/md5hashes.json: {raw_key} -> {rel.as_posix()}")
@@ -1402,6 +1459,16 @@ def validate_md5hashes_json(directory: Path, report: ComparisonReport, label: st
                 f"(recorded={expected_md5}, actual={actual_md5})"
             )
     return normalized_keys
+
+
+def compare_md5_inventories(golden: Path, candidate: Path, report: ComparisonReport) -> None:
+    def inventory(directory: Path, side: str) -> set[str] | None:
+        if (directory / "md5hashes.json").is_file():
+            return validate_md5hashes_json(directory, report, f"{directory.name}[{side}]")
+        return None
+
+    if inventory(golden, "golden") != inventory(candidate, "candidate"):
+        report.mismatches.append(f"{golden.name}/md5hashes.json: key inventories differ")
 
 
 def _read_pickle_gz(path: Path) -> Any:
@@ -1509,8 +1576,7 @@ def compare_index_directory(
         syldbs = list((idx_dir / "database").glob("*.syldb"))
         if not syldbs or any(s.stat().st_size == 0 for s in syldbs):
             report.mismatches.append(f"index[{side}]/database/*.syldb: missing or empty Sylph sketch")
-        if (idx_dir / "md5hashes.json").is_file():
-            validate_md5hashes_json(idx_dir, report, f"build/tethys/index[{side}]")
+    compare_md5_inventories(golden_index, candidate_index, report)
 
     return golden_fp_to_id, candidate_fp_to_id
 
@@ -1637,6 +1703,44 @@ def compare_sylph_profile_tsv_gz(
                     report.mismatches.append(err)
 
 
+def compare_salmon_estimates(golden, candidate, metric: str, report: ComparisonReport, label: str) -> None:
+    """Compare one aligned functional metric for one sample, with the §6 repeatability bounds."""
+    import numpy as np
+    import pandas as pd
+
+    g, c = (np.asarray(v, dtype=float).ravel() for v in (golden, candidate))
+    finite = np.isfinite(g)
+    if not np.array_equal(finite, np.isfinite(c)) or not np.array_equal(g[~finite], c[~finite], equal_nan=True):
+        report.mismatches.append(f"{label}: nonfinite estimates differ")
+        return
+    g, c = g[finite], c[finite]
+    if not len(g):
+        return
+    if metric == "number_of_reads":
+        tolerance = np.minimum(0.024, 0.004 * (1 + np.abs(g)))
+        mass_delta = abs(c.sum() - g.sum())
+        if mass_delta > 0.006:
+            report.mismatches.append(f"{label}: read mass differs by {mass_delta:.8g} (limit 0.006)")
+    elif metric == "tpm":
+        tolerance = CONTINUOUS_ATOL + 0.026 * np.abs(g)
+    else:
+        raise ValueError(f"Uncalibrated Salmon metric {metric!r}")
+    outside = np.flatnonzero(np.abs(c - g) > tolerance)
+    if outside.size:
+        i = outside[0]
+        report.mismatches.append(f"{label}: {outside.size} estimates outside tolerance; first finite cell "
+                                 f"{i}: golden={g[i]}, candidate={c[i]}, tolerance={tolerance[i]}")
+    # Average ranks preserve ties. A formerly constant vector has no defined correlation.
+    gr, cr = pd.Series(g).rank(), pd.Series(c).rank()
+    if gr.nunique() == 1 or cr.nunique() == 1:
+        if gr.nunique() != cr.nunique():
+            report.mismatches.append(f"{label}: constant rank structure changed")
+    else:
+        rho = gr.corr(cr)
+        if not rho >= 0.99999:
+            report.mismatches.append(f"{label}: Spearman correlation {rho:.9f} below 0.99999")
+
+
 def compare_parquet_tables(
     golden: Path,
     candidate: Path,
@@ -1644,6 +1748,7 @@ def compare_parquet_tables(
     label: str,
     *,
     discrete: bool = False,
+    functional: bool = False,
 ) -> None:
     """Compare labeled Parquet DataFrames by exact index/columns/dtypes and numeric rules (§6)."""
     import pandas as pd
@@ -1663,7 +1768,7 @@ def compare_parquet_tables(
     if set(gdf.columns) != set(cdf.columns):
         report.mismatches.append(f"{label}: columns differ ({list(gdf.columns)} vs {list(cdf.columns)})")
         return
-    if set(gdf.index) != set(cdf.index):
+    if gdf.index.names != cdf.index.names or set(gdf.index) != set(cdf.index):
         report.mismatches.append(f"{label}: index keys differ")
         return
 
@@ -1672,13 +1777,16 @@ def compare_parquet_tables(
     cdf_aligned = cdf.loc[gdf.index, cols]
 
     for col in cols:
-        if pd.api.types.is_numeric_dtype(gdf_aligned[col]) != pd.api.types.is_numeric_dtype(cdf_aligned[col]):
+        if gdf_aligned[col].dtype.kind != cdf_aligned[col].dtype.kind:
             report.mismatches.append(
                 f"{label}[{col}]: logical dtype mismatch ({gdf_aligned[col].dtype} vs {cdf_aligned[col].dtype})"
             )
             continue
+        if functional and not discrete and col in {"number_of_reads", "tpm"} and gdf[col].dtype.kind == "f":
+            compare_salmon_estimates(gdf_aligned[col], cdf_aligned[col], col, report, f"{label}[{col}]")
+            continue
         for idx_key, gv, cv in zip(gdf_aligned.index, gdf_aligned[col].tolist(), cdf_aligned[col].tolist()):
-            if discrete or not pd.api.types.is_numeric_dtype(gdf_aligned[col]):
+            if discrete or gdf_aligned[col].dtype.kind != "f":
                 err = compare_discrete_value(gv, cv, f"{label}[{idx_key}, {col}]")
             else:
                 err = compare_continuous_value(float(gv), float(cv), f"{label}[{idx_key}, {col}]")
@@ -1735,10 +1843,16 @@ def compare_netcdf_files(
             c_da = cds_aligned[var]
             if g_da.dims != c_da.dims:
                 c_da = c_da.transpose(*g_da.dims)
-            if (g_da.dtype.kind in {"i", "u", "f"}) != (c_da.dtype.kind in {"i", "u", "f"}):
+            if g_da.dtype.kind != c_da.dtype.kind:
                 report.mismatches.append(f"{label}[{var}]: logical dtype mismatch ({g_da.dtype} vs {c_da.dtype})")
                 continue
             is_discrete = var in DISCRETE_NC_VARS or g_da.dtype.kind not in {"f"}
+            if (Path(label).name.startswith(("feature.", "pathway.")) and not is_discrete
+                    and var in {"number_of_reads", "tpm"}):
+                for sample in g_da.coords["samples"].values:
+                    compare_salmon_estimates(g_da.sel(samples=sample), c_da.sel(samples=sample),
+                                             var, report, f"{label}[{sample}][{var}]")
+                continue
             g_flat = g_da.values.ravel().tolist()
             c_flat = c_da.values.ravel().tolist()
             for pos, (gv, cv) in enumerate(zip(g_flat, c_flat)):
@@ -1776,6 +1890,9 @@ def compare_run_outputs(
     report = ComparisonReport()
     golden_root = Path(golden_root)
     candidate_root = Path(candidate_root)
+
+    if _collect_relative_files(golden_root) != _collect_relative_files(candidate_root):
+        report.mismatches.append("Published file inventories differ")
 
     # 1. CheckM2 conditional presence
     if skip_checkm2:
@@ -1914,7 +2031,8 @@ def compare_run_outputs(
                         report.mismatches.append(f"{rel}: pandas/pyarrow required to compare Parquet files")
                     else:
                         is_discrete = fn.startswith(DISCRETE_PARQUET_PREFIXES)
-                        compare_parquet_tables(g_out / fn, c_out / fn, report, rel, discrete=is_discrete)
+                        compare_parquet_tables(g_out / fn, c_out / fn, report, rel, discrete=is_discrete,
+                                               functional=branch == "func" and "_abundances." in fn)
                 report.checked_files.append(rel)
 
     # 8. Merged artifacts/*.nc
@@ -2057,12 +2175,11 @@ class Layer1PolicyAndTraceTests(unittest.TestCase):
             ),
             [],
         )
-        # 16 GiB nominal worker (~15,600 MiB registered) cannot schedule TETHYS_INDEX or CHECKM2 (16,384 MiB)
+        # 16 GiB nominal worker (~15,600 MiB registered) cannot schedule TETHYS_INDEX (16,384 MiB)
         errs_16g = validate_queue_resource_envelope(
             spec_resources, max_vcpus=8, registered_cpu_units=8192, registered_memory_mib=15600
         )
         self.assertTrue(any("TETHYS_INDEX" in e and "16384" in e for e in errs_16g), errs_16g)
-        self.assertTrue(any("CHECKM2" in e and "16384" in e for e in errs_16g), errs_16g)
 
         # Oversized vCPU request must name the process and requested capacity
         bad = dict(spec_resources)
@@ -2178,6 +2295,18 @@ class Layer1PolicyAndTraceTests(unittest.TestCase):
         merge_fresh = parse_nextflow_trace(_trace_from_rows([("merge_phase:MERGE_ARTIFACTS", "COMPLETED")]))
         self.assertEqual(validate_trace_logical_tasks(merge_fresh, mode="merge", expect_all_cached=True), [])
 
+    def test_static_scan_tags_count_distinct_completions_and_deduplicate_only_retries(self):
+        def scan(task, status, attempt):
+            return TraceRecord("KOFAM_SCAN", "kofam", "KOFAM_SCAN (kofam)", status, "0", str(task),
+                               attempt=attempt)
+        others = [TraceRecord(name, "", name, "COMPLETED", "0") for name, count in
+                  expected_logical_task_counts("build", n_genomes=2, n_samples=0).items()
+                  if name != "KOFAM_SCAN" for _ in range(count)]
+        scans = [scan(1, "FAILED", 1), scan(2, "COMPLETED", 1), scan(3, "COMPLETED", 2)]
+        self.assertEqual(validate_trace_logical_tasks(others + scans, mode="build"), [])
+        self.assertTrue(validate_trace_logical_tasks(others + scans[:2], mode="build"))
+        self.assertTrue(validate_trace_logical_tasks(others + scans + [scan(4, "COMPLETED", 1)], mode="build"))
+
     def test_flat_config_parser_handles_multiline_before_script_and_regex_selectors(self):
         sample = (
             "process.executor = 'awsbatch'\n"
@@ -2213,6 +2342,62 @@ class Layer2ComparatorTests(unittest.TestCase):
         # Discrete: exact equality even as floats, never rounded
         self.assertIsNone(compare_discrete_value(5.0, 5, "exact_float_int"))
         self.assertIsNotNone(compare_discrete_value(5.0, 5.000001, "no_rounding"))
+
+    def test_md5_producer_relative_and_directory_relative_keys(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            index = Path(tmp) / "build/tethys/index"
+            index.mkdir(parents=True)
+            data = index / "config.json"
+            data.write_bytes(b"config")
+            digest = hashlib.md5(data.read_bytes()).hexdigest()
+            for key in ("config.json", "build/tethys/index/config.json", "/task/build/tethys/index/config.json"):
+                with self.subTest(key=key):
+                    manifest = index / "md5hashes.json"
+                    manifest.write_text(json.dumps({key: digest}))
+                    report = ComparisonReport()
+                    self.assertEqual(validate_md5hashes_json(index, report, "index"), {"config.json"})
+                    self.assertTrue(report.ok, report.mismatches)
+                    manifest.write_text(json.dumps({key: "0" * 32}))
+                    report = ComparisonReport()
+                    validate_md5hashes_json(index, report, "index")
+                    self.assertIn("MD5 mismatch", report.mismatches[0])
+
+    def test_pyrodigal_prefix_permutation_preserves_genes_and_all_other_fields(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            golden, candidate = (Path(tmp) / name for name in ("golden.ffn", "candidate.ffn"))
+            records = ">a_1 # 1 # 3 # 1 # ID=1_1;partial=00;\nATG\n>b_1 # 4 # 6 # -1 # ID=2_1;partial=00;\nCAT\n"
+            swapped = records.replace("ID=1_", "ID=x_").replace("ID=2_", "ID=1_").replace("ID=x_", "ID=2_")
+            golden.write_text(records)
+            for change, valid in (
+                (swapped, True),
+                (swapped.replace("ID=2_1", "ID=1_1"), False),
+                (swapped.replace("ID=2_1", "ID=2_2"), False),
+                (swapped.replace("partial=00", "partial=10"), False),
+                (swapped.replace("ATG", "ATA"), False),
+                (swapped.replace(">a_1", ">a_2"), False),
+            ):
+                with self.subTest(change=change):
+                    candidate.write_text(change)
+                    report = ComparisonReport()
+                    compare_fasta_files(golden, candidate, report, "genes.ffn")
+                    self.assertEqual(report.ok, valid, report.mismatches)
+
+    @unittest.skipUnless(all(find_spec(dep) for dep in TABULAR_DEPS), "numeric dependencies required")
+    def test_salmon_bounds_require_cells_mass_rank_and_identical_nonfinite_masks(self):
+        for metric, g, c, error in (
+            ("number_of_reads", [2.0, 3.0], [2.001, 2.999], None),
+            ("number_of_reads", [10.0, 20.0], [10.004, 20.004], "read mass"),
+            ("number_of_reads", [10.0, 20.0], [10.1, 19.9], "outside tolerance"),
+            ("tpm", [9.99, 10.0], [10.0, 9.99], "Spearman"),
+            ("tpm", [float("inf")], [float("-inf")], "nonfinite"),
+        ):
+            with self.subTest(metric=metric, error=error):
+                report = ComparisonReport()
+                compare_salmon_estimates(g, c, metric, report, metric)
+                if error:
+                    self.assertIn(error, " ".join(report.mismatches))
+                else:
+                    self.assertTrue(report.ok, report.mismatches)
 
     def test_cluster_fasta_gff_kofam_manifest_preprocess_index_sylph_checkm2_comparators(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -2322,8 +2507,8 @@ class Layer2ComparatorTests(unittest.TestCase):
                 "s3://bucket/inputs/genomes/GCF_020181455.1.fna": "GCF_020181455.1:shaA",
                 "genomes/GCF_020181455.1.fna": "GCF_020181455.1:shaA",
             }
-            g_cds_map = {"/local/work/prodigal/GCF_020181455.1.ffn": "GCF_020181455.1:ffnA"}
-            c_cds_map = {"s3://bucket/results/build/prodigal/GCF_020181455.1.ffn": "GCF_020181455.1:ffnA"}
+            g_cds_map = {"/local/work/prodigal/GCF_020181455.1.ffn": f"GCF_020181455.1:{sha256_file(g / 'build/prodigal/GCF_020181455.1.ffn')}"}
+            c_cds_map = {"s3://bucket/results/build/prodigal/GCF_020181455.1.ffn": f"GCF_020181455.1:{sha256_file(c / 'build/prodigal/GCF_020181455.1.ffn')}"}
 
             report = compare_run_outputs(
                 g,
@@ -2560,9 +2745,10 @@ class _SubmitSpyHandler(http.server.BaseHTTPRequestHandler):
 
 @unittest.skipUnless(shutil.which("nextflow"), "Nextflow is required for AWS profile contract tests")
 class AwsBatchProfileContractTests(unittest.TestCase):
-    def test_awsbatch_profile_renders_required_settings_and_13_process_resources(self):
+    def test_awsbatch_profile_renders_required_settings_and_active_process_resources(self):
         with tempfile.TemporaryDirectory() as clean_cwd:
-            proc = run_nextflow_config_flat(REPO, profile="awsbatch", cwd=Path(clean_cwd))
+            images = {"TETHYS_AWS_BUILD_IMAGE": "build:test", "TETHYS_AWS_TETHYS_IMAGE": "tethys:test"}
+            proc = run_nextflow_config_flat(REPO, profile="awsbatch", cwd=Path(clean_cwd), extra_env=images)
             self.assertEqual(proc.returncode, 0, proc.stdout)
             cfg = parse_nextflow_flat_config(proc.stdout)
 
@@ -2576,7 +2762,7 @@ class AwsBatchProfileContractTests(unittest.TestCase):
             self.assertGreaterEqual(int(queue_size), 1)
             self.assertLessEqual(int(queue_size), 8)
 
-            group_containers: dict[str, set[str]] = {"build": set(), "tethys": set(), "checkm2": set()}
+            group_containers: dict[str, set[str]] = {"build": set(), "tethys": set()}
             for proc_name, (img_group, cpus, mem_mib, hrs) in AWS_PROCESS_CONTRACT.items():
                 directives = resolve_process_directives(cfg, proc_name)
                 self.assertEqual(int(directives["cpus"]), cpus, f"{proc_name} cpus")
@@ -2588,9 +2774,8 @@ class AwsBatchProfileContractTests(unittest.TestCase):
                 self.assertTrue(container, f"{proc_name} missing container mapping")
                 group_containers[img_group].add(container)
 
-            # Each of the 3 image groups maps consistently to one container definition
-            for group, containers in group_containers.items():
-                self.assertEqual(len(containers), 1, f"Inconsistent containers for {group}: {containers}")
+            self.assertEqual(group_containers, {"build": {"build:test"}, "tethys": {"tethys:test"}})
+            self.assertNotIn("TETHYS_AWS_CHECKM2_IMAGE", proc.stdout)
 
     def test_awsbatch_b1_before_script_rewrites_helpers_across_parent_to_child_shell(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -2636,65 +2821,38 @@ class AwsBatchProfileContractTests(unittest.TestCase):
                 self.assertIn("/opt/tethys", invocations[8]["pythonpath"].split(os.pathsep))
                 self.assertTrue(invocations[14]["argv"][0].endswith("unrelated script.py"))
 
-    def test_awsbatch_stub_run_refused_early_for_all_modes_with_zero_submissions(self):
+    def test_awsbatch_stub_and_checkm2_guards_refuse_before_submission(self):
         _SubmitSpyHandler.recorded_requests = []
-        server = http.server.HTTPServer(("127.0.0.1", 0), _SubmitSpyHandler)
-        port = server.server_address[1]
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        self.addCleanup(server.shutdown)
-        self.addCleanup(server.server_close)
+        with http.server.HTTPServer(("127.0.0.1", 0), _SubmitSpyHandler) as server:
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                self.check_no_submit_guards(server.server_port)
+            finally:
+                server.shutdown()
+                thread.join()
 
-        mode_args = {
-            "build": [
-                "--mode", "build",
-                "--genomes_dir", "s3://dummy-bucket/inputs/genomes",
-                "--kofam_db", "s3://dummy-bucket/references/kofam/v1",
-                "--skip_checkm2", "true",
-            ],
-            "profile": [
-                "--mode", "profile",
-                "--samplesheet", "s3://dummy-bucket/inputs/samplesheet.csv",
-                "--index_dir", "s3://dummy-bucket/results/build/tethys/index",
-            ],
-            "merge": [
-                "--mode", "merge",
-            ],
-            "all": [
-                "--mode", "all",
-                "--genomes_dir", "s3://dummy-bucket/inputs/genomes",
-                "--samplesheet", "s3://dummy-bucket/inputs/samplesheet.csv",
-                "--kofam_db", "s3://dummy-bucket/references/kofam/v1",
-                "--skip_checkm2", "true",
-            ],
-        }
-
-        for mode, extra in mode_args.items():
-            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as launch_dir:
-                launch = Path(launch_dir)
-                env = clean_offline_env({"AWS_ENDPOINT_URL": f"http://127.0.0.1:{port}"})
-                proc = subprocess.run(
-                    [
-                        "nextflow", "run", str(REPO / "main.nf"),
-                        "-ansi-log", "false",
-                        "-profile", "awsbatch",
-                        "-stub-run",
-                        "-w", "s3://dummy-bucket/work/stub-check",
-                        "--outdir", "s3://dummy-bucket/results/stub-check",
-                        *extra,
-                    ],
-                    cwd=str(launch),
-                    env=env,
-                    text=True,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    timeout=120,
-                )
-                self.assertNotEqual(proc.returncode, 0, f"Mode {mode} unexpectedly succeeded with -stub-run")
-                self.assertNotIn("Unknown configuration profile", proc.stdout, proc.stdout)
-                self.assertRegex(proc.stdout, r"(?i)stub", f"Expected clear stub-refusal error for {mode}:\n{proc.stdout}")
-                self.assertEqual(list(launch.glob("work/*/*/.command.run")), [])
-                self.assertEqual(_SubmitSpyHandler.recorded_requests, [], "Unexpected AWS API call during -stub-run")
+    def check_no_submit_guards(self, port):
+        cases = [
+            (["-stub-run", "--skip_checkm2", "true"], "AWS Batch refuses -stub-run"),
+            (["--skip_checkm2", "false"], "AWS Batch v1 requires --skip_checkm2 true"),
+        ]
+        for mode in ("build", "profile", "merge", "all"):
+            for flags, error in cases:
+                with self.subTest(mode=mode, flags=flags), tempfile.TemporaryDirectory() as launch:
+                    cmd = [
+                        "nextflow", "run", str(REPO / "main.nf"), "-ansi-log", "false", "-profile", "awsbatch",
+                        "-w", "s3://dummy-bucket/work/guard", "--outdir", "s3://dummy-bucket/results/guard",
+                        "--mode", mode, *flags,
+                    ]
+                    proc = subprocess.run(
+                        cmd, cwd=launch, env=clean_offline_env({"AWS_ENDPOINT_URL": f"http://127.0.0.1:{port}"}),
+                        text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=120,
+                    )
+                    self.assertNotEqual(proc.returncode, 0, proc.stdout)
+                    self.assertIn(error, proc.stdout)
+                    self.assertFalse(list(Path(launch).rglob(".command.run")))
+                    self.assertEqual(_SubmitSpyHandler.recorded_requests, [])
 
     def test_awsbatch_rejects_local_paths_or_local_config_injection_before_submission(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -3206,8 +3364,8 @@ class GatedAcceptanceTests(unittest.TestCase):
             candidate_dir,
             golden_assembly_map=maps["golden_assembly_map"],
             candidate_assembly_map=maps["candidate_assembly_map"],
-            golden_cds_map=maps.get("golden_cds_map"),
-            candidate_cds_map=maps.get("candidate_cds_map"),
+            golden_cds_map=maps["golden_cds_map"],
+            candidate_cds_map=maps["candidate_cds_map"],
             skip_checkm2=skip_checkm2,
             expected_pathway_db_sha256=os.environ.get("TETHYS_PATHWAY_DB_SHA256"),
         )
@@ -3222,7 +3380,7 @@ class GatedAcceptanceTests(unittest.TestCase):
         mode = os.environ.get("TETHYS_TRACE_MODE", "all")
         skip_checkm2 = os.environ.get("TETHYS_COMPARE_SKIP_CHECKM2", "true").lower() in {"1", "true", "yes"}
         expect_cached = os.environ.get("TETHYS_TRACE_CACHED", "false").lower() in {"1", "true", "yes"}
-        records = parse_nextflow_trace(trace_path.read_text(encoding="utf-8"))
+        records = parse_nextflow_trace(trace_path.read_text(encoding="utf-8"), trace_path.parent / "work")
         errors = validate_trace_logical_tasks(
             records,
             mode=mode,

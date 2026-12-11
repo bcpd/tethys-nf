@@ -290,9 +290,6 @@ def checkBatchProcesses(runMode, building, profiling) {
   if( building ) {
     scopes.build_phase = ['CLUSTER_SKANI', 'PRODIGAL_PYRO', 'VERIFY_KOFAM_DB', 'KOFAM_SCAN',
                           'CONCAT_KOFAM', 'BUILD_MANIFEST', 'TETHYS_PREPROCESS', 'TETHYS_INDEX']
-    if( !params.skip_checkm2 ) {
-      scopes.build_phase.addAll(['VERIFY_CHECKM2_DB', 'CHECKM2'])
-    }
   }
   if( profiling ) {
     scopes.profile_phase = ['PROFILE_TAX', 'PROFILE_FUNC']
@@ -330,6 +327,9 @@ def checkBatchInputs(runMode) {
   if( workflow.stubRun ) {
     throw new IllegalArgumentException('AWS Batch refuses -stub-run in every mode')
   }
+  if( !params.skip_checkm2 ) {
+    throw new IllegalArgumentException('AWS Batch v1 requires --skip_checkm2 true in every mode')
+  }
   if( workflow.profile != 'awsbatch' ) {
     throw new IllegalArgumentException('Select the awsbatch profile on its own')
   }
@@ -340,19 +340,10 @@ def checkBatchInputs(runMode) {
   if( building ) {
     requireS3(params.genomes_dir, '--genomes_dir')
     requireS3(params.kofam_db, '--kofam_db')
-    if( !params.skip_checkm2 ) {
-      requireS3(params.checkm2_db, '--checkm2_db')
-      if( !params.checkm2_db.endsWith('.dmnd') || params.checkm2_db.any { c -> '*?[]{}'.contains(c) } ) {
-        throw new IllegalArgumentException('--checkm2_db must name one frozen .dmnd object')
-      }
-    }
     if( params.pathway_db ) {
       requireS3(params.pathway_db, '--pathway_db')
     }
     def hashes = ['TETHYS_KOFAM_PROFILES_SHA256', 'TETHYS_KOFAM_KO_LIST_SHA256', 'TETHYS_PATHWAY_DB_SHA256']
-    if( !params.skip_checkm2 ) {
-      hashes.add('TETHYS_CHECKM2_SHA256')
-    }
     hashes.each { key ->
       if( !(env(key) ==~ /[0-9a-fA-F]{64}/) ) {
         throw new IllegalArgumentException("Set ${key} from the frozen reference manifest")
@@ -368,9 +359,6 @@ def checkBatchInputs(runMode) {
   checkBatchProcesses(runMode, building, profiling)
   if( building ) {
     resolveKofamRelease(params.kofam_db)
-    if( !params.skip_checkm2 && !file(params.checkm2_db, glob: false).isFile() ) {
-      throw new IllegalArgumentException("Missing frozen CheckM2 database: ${params.checkm2_db}")
-    }
     if( params.pathway_db && !file(stripTrailingSlashes(params.pathway_db), glob: false).isFile() ) {
       throw new IllegalArgumentException("Missing frozen pathway database: ${params.pathway_db}")
     }

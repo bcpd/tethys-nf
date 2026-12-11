@@ -114,14 +114,6 @@ Resources:
       EncryptionConfiguration:
         EncryptionType: AES256
 
-  CheckM2Repository:
-    Type: AWS::ECR::Repository
-    Properties:
-      RepositoryName: !Sub '${RepositoryPrefix}/checkm2'
-      ImageTagMutability: IMMUTABLE
-      EncryptionConfiguration:
-        EncryptionType: AES256
-
   BatchLogGroup:
     Type: AWS::Logs::LogGroup
     Properties:
@@ -303,7 +295,6 @@ Resources:
                 batch:Image:
                   - !Sub '${BuildRepository.RepositoryUri}@sha256:*'
                   - !Sub '${TethysRepository.RepositoryUri}@sha256:*'
-                  - !Sub '${CheckM2Repository.RepositoryUri}@sha256:*'
           - Effect: Allow
             Action: batch:TagResource
             Resource:
@@ -360,7 +351,6 @@ Resources:
             Resource:
               - !GetAtt BuildRepository.Arn
               - !GetAtt TethysRepository.Arn
-              - !GetAtt CheckM2Repository.Arn
 
   ShutdownPolicy:
     Type: AWS::IAM::ManagedPolicy
@@ -401,8 +391,6 @@ Outputs:
     Value: !GetAtt BuildRepository.RepositoryUri
   TethysRepositoryUri:
     Value: !GetAtt TethysRepository.RepositoryUri
-  CheckM2RepositoryUri:
-    Value: !GetAtt CheckM2Repository.RepositoryUri
   JobQueueArn:
     Value: !Ref JobQueue
   ComputeEnvironmentArn:

@@ -132,16 +132,15 @@ Grant the stack's `DriverPolicyArn`, `ImagePushPolicyArn` and `ShutdownPolicyArn
 
 Price the stage against the **$50 cumulative validation ceiling** and allow time for drain. Batch can exceed the 8-vCPU maximum by one worker. Follow the spec's disk calculation with a 25% free-space reserve and increase `ROOT_VOLUME_GIB` before deployment if 200 GiB is insufficient. Set work retention to cover the full validation and resume window. The bucket expires `work/` after 30 days by default and retains inputs, references and results. CloudFormation retains the bucket on stack deletion.
 
-### Build and push the three images
+### Build and push the two Batch v1 images
 
-Use the three already-built amd64 base images from the local golden run. Set `BASE_BUILD`, `BASE_TETHYS` and `BASE_CHECKM2` to their local tags after checking the image IDs against the recorded bases. Run in Bash with the image-push identity. Use a unique `IMAGE_TAG` for each new set of images and save the build evidence outside the checkout.
+Use the two already-built amd64 base images from the local golden run. Set `BASE_BUILD` and `BASE_TETHYS` to their local tags after checking the image IDs against the recorded bases. Run in Bash with the image-push identity. Use a unique `IMAGE_TAG` for each new set of images and save the build evidence outside the checkout.
 
 ```bash
 export IMAGE_TAG="$VALIDATION_ID"
 mkdir -p "$LAUNCH/image-evidence"
 build_uri=$(stack_output BuildRepositoryUri)
 tethys_uri=$(stack_output TethysRepositoryUri)
-checkm2_uri=$(stack_output CheckM2RepositoryUri)
 aws ecr get-login-password --region us-west-2 |
   docker login --username AWS --password-stdin "${build_uri%%/*}"
 
@@ -165,13 +164,12 @@ push_image() (
 )
 
 push_image "$BASE_BUILD" "$build_uri" build &&
-  push_image "$BASE_TETHYS" "$tethys_uri" tethys &&
-  push_image "$BASE_CHECKM2" "$checkm2_uri" checkm2
+  push_image "$BASE_TETHYS" "$tethys_uri" tethys
 ```
 
 ### Launch and resume from the laptop
 
-Retain the `.nextflow` cache in `LAUNCH`. Keep the directory free of `conf/local.config` and use a clean `NXF_HOME` without user overrides. Make Nextflow 26.04.4 and `nf-amazon` 3.9.2 available in that `NXF_HOME`. Switch to the driver identity and load the stack outputs and pinned digests. Stage the fixture under `inputs/<fixture>/` with its genomes, reads and samplesheet. Stage the frozen releases under `references/<tool>/<release>/`. The KOfam prefix must contain `profiles.tar.gz` and `ko_list`. Export `TETHYS_KOFAM_PROFILES_SHA256`, `TETHYS_KOFAM_KO_LIST_SHA256`, `TETHYS_PATHWAY_DB_SHA256` and `TETHYS_CHECKM2_SHA256` from the frozen reference manifest before an all or build run. Use the verified packaged pathway database or supply the same frozen file explicitly as below.
+Retain the `.nextflow` cache in `LAUNCH`. Keep the directory free of `conf/local.config` and use a clean `NXF_HOME` without user overrides. Make Nextflow 26.04.4 and `nf-amazon` 3.9.2 available in that `NXF_HOME`. Switch to the driver identity and load the stack outputs and pinned digests. Stage the fixture under `inputs/<fixture>/` with its genomes, reads and samplesheet. Stage the frozen releases under `references/<tool>/<release>/`. The KOfam prefix must contain `profiles.tar.gz` and `ko_list`. Export `TETHYS_KOFAM_PROFILES_SHA256`, `TETHYS_KOFAM_KO_LIST_SHA256` and `TETHYS_PATHWAY_DB_SHA256` from the frozen reference manifest before an all or build run. Use the verified packaged pathway database or supply the same frozen file explicitly as below.
 
 ```bash
 cd "$LAUNCH"
@@ -180,7 +178,6 @@ export TETHYS_AWS_QUEUE="$(stack_output JobQueueArn)"
 export TETHYS_AWS_JOB_ROLE="$(stack_output JobRoleArn)"
 export TETHYS_AWS_BUILD_IMAGE="$(cat image-evidence/build.image)"
 export TETHYS_AWS_TETHYS_IMAGE="$(cat image-evidence/tethys.image)"
-export TETHYS_AWS_CHECKM2_IMAGE="$(cat image-evidence/checkm2.image)"
 printf "aws.batch.logsGroup = '%s'\n" "$(stack_output BatchLogGroupName)" > batch-ops.config
 nextflow -c batch-ops.config config "$CHECKOUT" -profile awsbatch -flat > effective.config
 
@@ -190,15 +187,15 @@ INPUT="s3://$BUCKET/inputs/$FIXTURE_ID"
 
 run_batch() {
   caffeinate -i nextflow -c batch-ops.config run "$CHECKOUT" -profile awsbatch -w "$WORK" \
-    --outdir "$OUT" "$@"
+    --outdir "$OUT" --skip_checkm2 true "$@"
 }
 
 all_inputs=(--mode all --genomes_dir "$INPUT/genomes" --samplesheet "$INPUT/samplesheet.csv"
-  --kofam_db "$KOFAM_S3_PREFIX" --checkm2_db "$CHECKM2_S3_OBJECT" --pathway_db "$PATHWAY_S3_OBJECT")
+  --kofam_db "$KOFAM_S3_PREFIX" --pathway_db "$PATHWAY_S3_OBJECT")
 run_batch "${all_inputs[@]}" -with-trace all.trace.tsv
 ```
 
-Set `FIXTURE_ID` and the three reference URI variables to the uploaded locations before launch. For the cheap validation stage, replace `--checkm2_db "$CHECKM2_S3_OBJECT"` with `--skip_checkm2 true`. Omit `--pathway_db` when using the verified packaged file. Use `--mode build` and drop the samplesheet to build an index only. Use a separate work and output prefix for each fresh stage.
+Set `FIXTURE_ID` and the two reference URI variables to the uploaded locations before launch. Batch v1 requires `--skip_checkm2 true` in every mode. The launch helper supplies it. Omit `--pathway_db` when using the verified packaged file. Use `--mode build` and drop the samplesheet to build an index only. Use a separate work and output prefix for each fresh stage.
 
 To profile against a previously published index, set `INDEX_S3` to its full S3 URI. To re-merge published profiles, use their existing output prefix.
 
