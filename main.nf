@@ -59,6 +59,22 @@ def pathLocator(path) {
   return path.scheme == 'file' ? path.toAbsolutePath().toString() : path.toUriString()
 }
 
+def stripTrailingSlashes(locator) {
+  return locator.toString().replaceAll('(?<=[^:/])/+$', '')
+}
+
+def resolveKofamRelease(kofamDb) {
+  def root = file(stripTrailingSlashes(kofamDb), glob: false)
+  def archive = root.resolve('profiles.tar.gz')
+  def koList = root.resolve('ko_list')
+  [archive, koList].each { target ->
+    if( !target.isFile() ) {
+      throw new IllegalArgumentException("Missing frozen KOfam object: ${pathLocator(target)}")
+    }
+  }
+  return [archive: archive, ko_list: koList]
+}
+
 def resolveSamplesheetFile(samplesheet, rawValue, columnName) {
   def text = rawValue?.toString()?.trim()
   if( !text ) {
@@ -66,7 +82,7 @@ def resolveSamplesheetFile(samplesheet, rawValue, columnName) {
   }
 
   if( samplesheet.scheme == 'file' || text.startsWith('s3://') ) {
-    def direct = file(text)
+    def direct = file(text, glob: false)
     if( direct.isFile() ) {
       return direct
     }
@@ -83,7 +99,8 @@ def resolveSamplesheetFile(samplesheet, rawValue, columnName) {
 }
 
 def loadSamplesheet(samplesheet) {
-  return channel.of(file(samplesheet, checkIfExists: true))
+  def sheet = (samplesheet instanceof java.nio.file.Path) ? samplesheet : file(samplesheet, checkIfExists: true, glob: false)
+  return channel.of(sheet)
     .flatMap { csv -> csv.splitCsv(header: true) }
     .map { row ->
       def sampleId = row.sample_id?.toString()
@@ -153,7 +170,7 @@ def loadSampleReads(samplesheet, readsPattern, runMode) {
     throw new IllegalArgumentException("Provide either --samplesheet or deprecated --reads when running in mode '${runMode}', not both.")
   }
   if( samplesheet ) {
-    return loadSamplesheet(file(samplesheet, checkIfExists: true))
+    return loadSamplesheet(file(samplesheet, checkIfExists: true, glob: false))
   }
   if( readsPattern ) {
     return loadReadGlob(readsPattern)
@@ -171,13 +188,14 @@ workflow build_phase {
     skip_checkm2: Boolean
 
   main:
+    genomesRoot = stripTrailingSlashes(genomes_dir)
     genomeFiles = channel
-      .fromPath("${genomes_dir}/*.fna", checkIfExists: false)
-      .mix(channel.fromPath("${genomes_dir}/*.fa", checkIfExists: false))
-      .mix(channel.fromPath("${genomes_dir}/*.fasta", checkIfExists: false))
-      .mix(channel.fromPath("${genomes_dir}/**/*.fna", checkIfExists: false))
-      .mix(channel.fromPath("${genomes_dir}/**/*.fa", checkIfExists: false))
-      .mix(channel.fromPath("${genomes_dir}/**/*.fasta", checkIfExists: false))
+      .fromPath("${genomesRoot}/*.fna", checkIfExists: false)
+      .mix(channel.fromPath("${genomesRoot}/*.fa", checkIfExists: false))
+      .mix(channel.fromPath("${genomesRoot}/*.fasta", checkIfExists: false))
+      .mix(channel.fromPath("${genomesRoot}/**/*.fna", checkIfExists: false))
+      .mix(channel.fromPath("${genomesRoot}/**/*.fa", checkIfExists: false))
+      .mix(channel.fromPath("${genomesRoot}/**/*.fasta", checkIfExists: false))
       .toSortedList { left, right -> left.toString() <=> right.toString() }
       .map { files -> requireNonEmptyItems(files, "--genomes_dir '${genomes_dir}' did not contain any uncompressed .fna, .fa, or .fasta files") }
     genomePaths = genomeFiles
@@ -194,9 +212,9 @@ workflow build_phase {
     clusters = cluster_out.map { cluster -> cluster.clusters }
 
     cloud = workflow.profile.tokenize(',').contains('awsbatch')
-    kofamRelease = cloud ? file(kofam_db) : null
-    profilesArchive = channel.value(cloud ? kofamRelease.resolve('profiles.tar.gz') : null)
-    koList = channel.value(cloud ? kofamRelease.resolve('ko_list') : null)
+    kofamRelease = cloud ? resolveKofamRelease(kofam_db) : null
+    profilesArchive = channel.value(cloud ? kofamRelease.archive : null)
+    koList = channel.value(cloud ? kofamRelease.ko_list : null)
     kofamDb = VERIFY_KOFAM_DB(channel.value(kofam_db), profilesArchive, koList)
     kofamInput = faa
       .combine(kofamDb)
@@ -207,7 +225,7 @@ workflow build_phase {
     annotations = CONCAT_KOFAM(kofamFiles)
     manifest = BUILD_MANIFEST(genomePaths, ffnFiles, clusters)
     preprocess = TETHYS_PREPROCESS(manifest, annotations, ffnFiles)
-    index = TETHYS_INDEX(preprocess, genomeFiles, channel.value(pathway_db ? file(pathway_db, checkIfExists: true) : null))
+    index = TETHYS_INDEX(preprocess, genomeFiles, channel.value(pathway_db ? file(stripTrailingSlashes(pathway_db), checkIfExists: true, glob: false) : null))
 
     if( !skip_checkm2 ) {
       dmnd = channel.value(cloud ? file(checkm2_db, checkIfExists: true, glob: false) : null)
@@ -230,9 +248,14 @@ workflow profile_phase {
   main:
     // Nextflow hashes a directory input without checking the files inside it.
     index_revision = index_dir.map { index ->
-      files("${pathLocator(index)}/**", type: 'file', hidden: true)
-        .collect { entry -> "${index.relativize(entry)}\t${java.nio.file.Files.size(entry)}\t${entry.lastModified()}".toString() }
-        .sort()
+      def entries = []
+      nextflow.file.FileHelper.visitFiles([type: 'file', hidden: true], index, '**') { entry ->
+        entries.add("${index.relativize(entry)}\t${java.nio.file.Files.size(entry)}\t${entry.lastModified()}".toString())
+      }
+      if( entries.isEmpty() ) {
+        error("Index revision for '${pathLocator(index)}' is empty.")
+      }
+      entries.sort()
     }
     tax_out = PROFILE_TAX(reads, index_dir, index_revision)
     func_out = PROFILE_FUNC(reads, index_dir, index_revision)
@@ -341,19 +364,34 @@ def checkBatchInputs(runMode) {
   }
   if( runMode == 'profile' || (runMode == 'merge' && params.index_dir) ) {
     requireS3(params.index_dir, '--index_dir')
-    if( !file(params.index_dir, glob: false).isDirectory() ) {
+  }
+  checkBatchProcesses(runMode, building, profiling)
+  if( building ) {
+    resolveKofamRelease(params.kofam_db)
+    if( !params.skip_checkm2 && !file(params.checkm2_db, glob: false).isFile() ) {
+      throw new IllegalArgumentException("Missing frozen CheckM2 database: ${params.checkm2_db}")
+    }
+    if( params.pathway_db && !file(stripTrailingSlashes(params.pathway_db), glob: false).isFile() ) {
+      throw new IllegalArgumentException("Missing frozen pathway database: ${params.pathway_db}")
+    }
+  }
+  if( profiling && params.samplesheet && !file(stripTrailingSlashes(params.samplesheet), glob: false).isFile() ) {
+    throw new IllegalArgumentException("Missing S3 samplesheet: ${params.samplesheet}")
+  }
+  if( runMode == 'profile' || (runMode == 'merge' && params.index_dir) ) {
+    if( !file(stripTrailingSlashes(params.index_dir), glob: false).isDirectory() ) {
       throw new IllegalArgumentException("Missing S3 index directory: ${params.index_dir}")
     }
   }
   if( runMode == 'merge' ) {
+    def outRoot = file(stripTrailingSlashes(params.outdir), glob: false)
     ['tax', 'func'].each { branch ->
-      def root = file(params.outdir, glob: false).resolve("profile/${branch}")
+      def root = outRoot.resolve("profile/${branch}")
       if( !root.isDirectory() ) {
         throw new IllegalArgumentException("Missing published S3 profile root: ${pathLocator(root)}")
       }
     }
   }
-  checkBatchProcesses(runMode, building, profiling)
 }
 
 workflow {
@@ -376,7 +414,7 @@ workflow {
     }
     else if( runMode == 'profile' ) {
       samples = loadSampleReads(params.samplesheet, params.reads, runMode)
-      indexChannel = channel.value(file(requireParam(params.index_dir, 'index_dir', runMode), checkIfExists: true))
+      indexChannel = channel.value(file(stripTrailingSlashes(requireParam(params.index_dir, 'index_dir', runMode)), checkIfExists: true, glob: false))
       profiles = profile_phase(samples, indexChannel)
       merge_phase(profiles.tax, profiles.func, indexChannel)
     }
@@ -395,11 +433,20 @@ workflow {
       merge_phase(profiles.tax, profiles.func, indexChannel)
     }
     else if( runMode == 'merge' ) {
-      defaultIndex = file("${params.outdir}/build/tethys/index")
-      mergeIndex = params.index_dir ? file(params.index_dir, checkIfExists: true) : (defaultIndex.exists() ? defaultIndex : null)
+      outRoot = file(stripTrailingSlashes(params.outdir), glob: false)
+      defaultIndex = outRoot.resolve('build/tethys/index')
+      mergeIndex = params.index_dir ? file(stripTrailingSlashes(params.index_dir), checkIfExists: true, glob: false) : (defaultIndex.exists() ? defaultIndex : null)
       indexChannel = channel.value(mergeIndex)
-      taxProfiles = channel.value([file("${params.outdir}/profile/tax", checkIfExists: true)])
-      funcProfiles = channel.value([file("${params.outdir}/profile/func", checkIfExists: true)])
+      taxRoot = outRoot.resolve('profile/tax')
+      funcRoot = outRoot.resolve('profile/func')
+      if( !taxRoot.isDirectory() ) {
+        throw new IllegalArgumentException("Missing published profile root: ${pathLocator(taxRoot)}")
+      }
+      if( !funcRoot.isDirectory() ) {
+        throw new IllegalArgumentException("Missing published profile root: ${pathLocator(funcRoot)}")
+      }
+      taxProfiles = channel.value([taxRoot])
+      funcProfiles = channel.value([funcRoot])
       merge_phase(taxProfiles, funcProfiles, indexChannel)
     }
     else {

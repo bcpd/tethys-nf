@@ -5,6 +5,7 @@ import csv
 import gzip
 import hashlib
 import http.server
+import io
 import json
 import math
 import os
@@ -15,9 +16,11 @@ import shutil
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import unittest
+import zipfile
 from collections import Counter
 from dataclasses import dataclass, field
 from importlib.util import find_spec
@@ -203,6 +206,7 @@ def clean_offline_env(extra: dict[str, str] | None = None) -> dict[str, str]:
     env = {k: v for k, v in os.environ.items() if k not in AWS_CREDENTIAL_ENV_VARS}
     env["NXF_OFFLINE"] = "true"
     env["NXF_DISABLE_CHECK_LATEST"] = "true"
+    env["NXF_PLUGINS_DEFAULT"] = "false"
     env["AWS_EC2_METADATA_DISABLED"] = "true"
     if extra:
         env.update(extra)
@@ -2724,6 +2728,445 @@ class AwsBatchProfileContractTests(unittest.TestCase):
             self.assertNotIn("Unknown configuration profile", proc.stdout, proc.stdout)
             self.assertRegex(proc.stdout, r"(?i)(s3://|kofam_db|local)", proc.stdout)
             self.assertEqual(list(repo_copy.glob("work/*/*/.command.run")), [])
+
+
+@unittest.skipUnless(shutil.which("nextflow"), "Nextflow is required for path and cloud module tests")
+class PathAndCloudModuleContractTests(unittest.TestCase):
+    def test_main_nf_path_helpers_kofam_release_and_s3_samplesheet_resolution(self):
+        """Verify F-04a, F-04b, F-10.1, and G-04 directly against main.nf helper functions."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir).resolve()
+            bracket_dir = tmp / "batch[1]"
+            kofam_ok = bracket_dir / "kofam_ok"
+            kofam_ok.mkdir(parents=True)
+            (kofam_ok / "profiles.tar.gz").write_bytes(b"archive")
+            (kofam_ok / "ko_list").write_text("knum\tthreshold\nK00001\t100.0\n", encoding="utf-8")
+
+            kofam_incomplete = bracket_dir / "kofam_incomplete"
+            kofam_incomplete.mkdir(parents=True)
+            (kofam_incomplete / "profiles.tar.gz").write_bytes(b"archive")
+
+            reads_dir = bracket_dir / "reads"
+            reads_dir.mkdir(parents=True)
+            local_r1 = reads_dir / "sample_R1.fastq.gz"
+            local_r1.write_bytes(b"\x1f\x8b")
+            local_sheet = bracket_dir / "samplesheet.csv"
+            local_sheet.write_text("sample_id,fastq_1,fastq_2\n", encoding="utf-8")
+
+            # Shadow file in CWD that a non-file-scheme samplesheet relative entry MUST NOT bind to (B8 / G-04).
+            launch = tmp / "launch_cwd"
+            (launch / "reads").mkdir(parents=True)
+            (launch / "reads" / "shadow_R1.fastq.gz").write_bytes(b"\x1f\x8b")
+
+            # Real JDK ZipFileSystem Path (scheme == 'jar' != 'file') exercises non-file provider resolution offline.
+            remote_zip = tmp / "remote_provider.zip"
+            with zipfile.ZipFile(remote_zip, "w") as zf:
+                zf.writestr("inputs/fix/samplesheet.csv", "sample_id,fastq_1,fastq_2\n")
+                zf.writestr("inputs/fix/reads/remote_R1.fastq.gz", "REMOTE")
+
+            probe_nf = tmp / "path_helpers_probe.nf"
+            probe_nf.write_text(
+                f"""nextflow.enable.types = true
+include {{ pathLocator; stripTrailingSlashes; resolveKofamRelease; resolveSamplesheetFile }} from '{REPO / "main.nf"}'
+
+def captureError(fn) {{
+  try {{
+    fn.call()
+    return ''
+  }} catch (Throwable ex) {{
+    return (ex.cause?.message ?: ex.message).toString()
+  }}
+}}
+
+workflow {{
+  // F-04b: trailing-slash normalization preserves scheme roots and strips redundant slashes
+  assert stripTrailingSlashes('s3://bucket/results/val1///') == 's3://bucket/results/val1'
+  assert stripTrailingSlashes('s3://bucket/inputs/genomes/') == 's3://bucket/inputs/genomes'
+  assert stripTrailingSlashes('/tmp/local/out/') == '/tmp/local/out'
+  assert stripTrailingSlashes('/') == '/'
+  assert stripTrailingSlashes('s3://') == 's3://'
+
+  // F-04a + F-10.1: resolveKofamRelease handles glob metacharacters '[1]' + trailing slash and rejects missing members
+  def ok = resolveKofamRelease('{kofam_ok}/')
+  assert ok.archive.name == 'profiles.tar.gz'
+  assert ok.ko_list.name == 'ko_list'
+
+  def missingErr = captureError({{ -> resolveKofamRelease('{kofam_incomplete}/') }})
+  assert missingErr.contains('Missing frozen KOfam object') && missingErr.contains('ko_list')
+
+  // F-10.1: local samplesheet direct and relative lookup with '[1]' metacharacters
+  def sheetPath = file('{local_sheet}', glob: false)
+  assert resolveSamplesheetFile(sheetPath, '{local_r1}', 'fastq_1') == file('{local_r1}', glob: false)
+  assert resolveSamplesheetFile(sheetPath, 'reads/sample_R1.fastq.gz', 'fastq_1') == file('{local_r1}', glob: false)
+
+  // B8 / G-04: non-file provider samplesheet must NOT resolve relative path against CWD shadow file, and must reject /local paths
+  def remoteFs = java.nio.file.FileSystems.newFileSystem(file('{remote_zip}', glob: false))
+  def remoteSheet = remoteFs.getPath('/inputs/fix/samplesheet.csv')
+  assert remoteSheet.scheme != 'file'
+  def resolvedRemote = resolveSamplesheetFile(remoteSheet, 'reads/remote_R1.fastq.gz', 'fastq_1')
+  assert resolvedRemote.scheme == remoteSheet.scheme
+  assert pathLocator(resolvedRemote).endsWith('/inputs/fix/reads/remote_R1.fastq.gz')
+
+  def shadowErr = captureError({{ -> resolveSamplesheetFile(remoteSheet, 'reads/shadow_R1.fastq.gz', 'fastq_1') }})
+  assert shadowErr.contains('path not found')
+
+  def hostLeakErr = captureError({{ -> resolveSamplesheetFile(remoteSheet, '{local_r1}', 'fastq_1') }})
+  assert hostLeakErr.contains('path not found')
+  remoteFs.close()
+  println 'PATH_HELPERS_OK'
+}}
+""",
+                encoding="utf-8",
+            )
+
+            proc = subprocess.run(
+                ["nextflow", "run", str(probe_nf), "-ansi-log", "false", "-w", str(tmp / "work")],
+                cwd=str(launch),
+                env=clean_offline_env(),
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                timeout=120,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout)
+            self.assertIn("PATH_HELPERS_OK", proc.stdout)
+
+    def test_trailing_slashes_glob_chars_and_empty_index_revision_across_modes(self):
+        """Verify F-04b, F-04c, F-10.1, and G-04 through real main.nf profile and merge runs."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir).resolve() / "run[1]"
+            root.mkdir(parents=True)
+            shutil.copy(REPO / "main.nf", root)
+            shutil.copytree(REPO / "modules", root / "modules")
+            (root / "nextflow.config").write_text("process.cpus = 1\n", encoding="utf-8")
+
+            scripts = root / "bin"
+            scripts.mkdir()
+            (scripts / "python").symlink_to(sys.executable)
+            for name in ("taxonomy", "pathway"):
+                (scripts / f"tethys-profile-{name}.py").write_text(
+                    "import argparse\nfrom pathlib import Path\n"
+                    "p = argparse.ArgumentParser()\n"
+                    "p.add_argument('-1', type=Path, dest='r1'); p.add_argument('-2', type=Path, dest='r2')\n"
+                    "p.add_argument('-n'); p.add_argument('-d', type=Path); p.add_argument('-o', type=Path)\n"
+                    "a, _ = p.parse_known_args()\n"
+                    "assert (a.d / 'config.json').is_file()\n"
+                    "out = a.o / a.n / 'output'\nout.mkdir(parents=True)\n"
+                    "(out / 'table.tsv').write_text(a.r1.read_text() + ':' + a.r2.read_text())\n",
+                    encoding="utf-8",
+                )
+            (scripts / "tethys-merge.py").write_text(
+                "import argparse\nfrom pathlib import Path\n"
+                "p = argparse.ArgumentParser()\n"
+                "p.add_argument('--taxonomic_profiling_directory', type=Path)\n"
+                "p.add_argument('--pathway_profiling_directory', type=Path)\n"
+                "p.add_argument('--index_directory', type=Path)\n"
+                "p.add_argument('--output_directory', type=Path)\n"
+                "a, _ = p.parse_known_args()\n"
+                "marker = 'with-index' if (a.index_directory and (a.index_directory / 'config.json').is_file()) else 'no-index'\n"
+                "(a.output_directory / 'merged.nc').write_text(marker)\n",
+                encoding="utf-8",
+            )
+
+            reads_dir = root / "reads[1]"
+            reads_dir.mkdir()
+            (reads_dir / "r1.fq").write_text("F", encoding="utf-8")
+            (reads_dir / "r2.fq").write_text("R", encoding="utf-8")
+            sheet = reads_dir / "samplesheet.csv"
+            sheet.write_text("sample_id,fastq_1,fastq_2\nmock A,r1.fq,r2.fq\n", encoding="utf-8")
+
+            empty_index = root / "empty_index"
+            empty_index.mkdir()
+            outdir = root / "results[1]"
+            env = clean_offline_env({"PATH": f"{Path(sys.executable).parent}:{os.environ.get('PATH', '')}"})
+
+            # F-04c: empty index directory MUST fail with empty index revision error
+            bad_empty = subprocess.run(
+                [
+                    "nextflow", "run", "main.nf", "-ansi-log", "false",
+                    "--mode", "profile",
+                    "--samplesheet", str(sheet),
+                    "--index_dir", f"{empty_index}/",
+                    "--outdir", f"{outdir}/",
+                ],
+                cwd=str(root),
+                env=env,
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                timeout=120,
+            )
+            self.assertNotEqual(bad_empty.returncode, 0, bad_empty.stdout)
+            self.assertIn("Index revision", bad_empty.stdout)
+            self.assertIn("is empty.", bad_empty.stdout)
+
+            # F-04b + F-10.1: populated index + trailing slashes + '[1]' glob metacharacters succeed in profile & merge
+            valid_index = root / "index[1]"
+            valid_index.mkdir()
+            (valid_index / "config.json").write_text("{}", encoding="utf-8")
+            ok_prof = subprocess.run(
+                [
+                    "nextflow", "run", "main.nf", "-ansi-log", "false",
+                    "--mode", "profile",
+                    "--samplesheet", str(sheet),
+                    "--index_dir", f"{valid_index}///",
+                    "--outdir", f"{outdir}///",
+                ],
+                cwd=str(root),
+                env=env,
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                timeout=120,
+            )
+            self.assertEqual(ok_prof.returncode, 0, ok_prof.stdout)
+            self.assertEqual((outdir / "artifacts" / "merged.nc").read_text(), "with-index")
+
+            # Standalone merge with trailing slash on --outdir discovers default build/tethys/index cleanly (F-04b)
+            default_idx = outdir / "build" / "tethys" / "index"
+            default_idx.mkdir(parents=True)
+            (default_idx / "config.json").write_text("{}", encoding="utf-8")
+            ok_merge = subprocess.run(
+                [
+                    "nextflow", "run", "main.nf", "-ansi-log", "false",
+                    "--mode", "merge",
+                    "--outdir", f"{outdir}///",
+                ],
+                cwd=str(root),
+                env=env,
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                timeout=120,
+            )
+            self.assertEqual(ok_merge.returncode, 0, ok_merge.stdout)
+            self.assertEqual((outdir / "artifacts" / "merged.nc").read_text(), "with-index")
+
+    def test_cloud_module_branches_execute_offline(self):
+        """Execute cloud script: branches of all 6 modified modules offline (G-02, B3-B7, R8)."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir).resolve()
+            shutil.copytree(REPO / "modules", tmp / "modules")
+            scripts = tmp / "bin"
+            scripts.mkdir()
+            shutil.copy(REPO / "bin" / "tethys-build-manifest.py", scripts)
+
+            # Mock bioinformatics binaries on PATH for cloud module branch execution
+            mock_bin = tmp / "mock_bin"
+            mock_bin.mkdir()
+            (mock_bin / "python").symlink_to(sys.executable)
+            (mock_bin / "hmmstat").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            (mock_bin / "hmmstat").chmod(0o755)
+            (mock_bin / "exec_annotation").write_text(
+                "#!/usr/bin/env python\nimport sys\nfrom pathlib import Path\n"
+                "args = sys.argv[1:]\n"
+                "prof = Path(args[args.index('--profile') + 1])\n"
+                "ko = Path(args[args.index('--ko-list') + 1])\n"
+                "out = Path(args[args.index('-o') + 1])\n"
+                "assert (prof / 'K00001.hmm').is_file() and ko.is_file()\n"
+                "out.write_text('*\\tgene1\\tK00001\\t100\\t200\\t1e-20\\tdesc\\n')\n",
+                encoding="utf-8",
+            )
+            (mock_bin / "exec_annotation").chmod(0o755)
+            (mock_bin / "pykofamsearch").write_text(
+                "#!/usr/bin/env python\nimport sys\nfrom pathlib import Path\n"
+                "args = sys.argv[1:]\n"
+                "db = Path(args[args.index('-d') + 1])\n"
+                "out = Path(args[args.index('-o') + 1])\n"
+                "assert (db / 'profiles' / 'K00001.hmm').is_file() and (db / 'ko_list').is_file()\n"
+                "out.write_text('gene2\\tK00002\\n')\n",
+                encoding="utf-8",
+            )
+            (mock_bin / "pykofamsearch").chmod(0o755)
+            (mock_bin / "checkm2").write_text(
+                "#!/bin/sh\nset -eu\n"
+                "while [ $# -gt 0 ]; do\n"
+                "  case \"$1\" in -i) in_dir=$2; shift;; -o) out_dir=$2; shift;; --database_path) db=$2; shift;; esac\n"
+                "  shift\n"
+                "done\n"
+                "test -f \"$db\" && test -f \"$in_dir/g1.faa\" && test -f \"$in_dir/g2.faa\"\n"
+                "printf 'Name\\tCompleteness\\ng1\\t99.0\\ng2\\t98.0\\n' > \"$out_dir/quality_report.tsv\"\n",
+                encoding="utf-8",
+            )
+            (mock_bin / "checkm2").chmod(0o755)
+
+            (scripts / "tethys-index.py").write_text(
+                "import argparse, csv\nfrom pathlib import Path\n"
+                "p = argparse.ArgumentParser()\n"
+                "p.add_argument('-f'); p.add_argument('-m'); p.add_argument('-g'); p.add_argument('-d'); p.add_argument('-p')\n"
+                "p.add_argument('--pathway_database', required=True)\n"
+                "a = p.parse_args()\n"
+                "with open(a.g) as fh:\n"
+                "    rows = list(csv.reader(fh, delimiter='\\t'))\n"
+                "# Excluded genome g2 MUST NOT appear in staged-genomes.tsv (B4 / G-02)\n"
+                "assert rows == [['g1', 'genomes/g1.fna']], rows\n"
+                "assert Path('genomes/g1.fna').is_file()\n"
+                "assert Path(a.pathway_database).read_bytes() == b'frozen-pathway-bytes'\n"
+                "idx = Path(a.d); idx.mkdir(parents=True)\n"
+                "(idx / 'config.json').write_text('{}')\n",
+                encoding="utf-8",
+            )
+
+            # Materialize 500 minimal valid HMMs in profiles.tar.gz + ko_list + checkm2.dmnd + pathway.pkl.gz
+            archive_path = tmp / "profiles.tar.gz"
+            hmm_bytes = b"HMMER3/f [3.4]\nNAME  K00001\nLENG  10\n//\n"
+            with tarfile.open(archive_path, "w:gz") as tf:
+                for idx in range(1, 501):
+                    info = tarfile.TarInfo(name=f"profiles/K{idx:05d}.hmm")
+                    info.size = len(hmm_bytes)
+                    tf.addfile(info, io.BytesIO(hmm_bytes))
+            ko_list_path = tmp / "ko_list"
+            ko_list_path.write_text("knum\tthreshold\tscore_type\nK00001\t100.0\tfull\n", encoding="utf-8")
+            dmnd_path = tmp / "frozen.dmnd"
+            dmnd_path.write_bytes(b"DIAMOND-DB")
+            pathway_path = tmp / "pathway with spaces.pkl.gz"
+            pathway_path.write_bytes(b"frozen-pathway-bytes")
+
+            # Inputs for cloud BUILD_MANIFEST, KOFAM_SCAN, CHECKM2, and TETHYS_INDEX (with g2 dropped in preprocess)
+            for gid in ("g1", "g2"):
+                (tmp / f"{gid}.fna").write_text(f">{gid}\nACGT\n", encoding="utf-8")
+                (tmp / f"{gid}.faa").write_text(f">{gid}_1\nMK\n", encoding="utf-8")
+                (tmp / f"{gid}.ffn").write_text(f">{gid}_1\nATGAAA\n", encoding="utf-8")
+            (tmp / "clusters.tsv").write_text(
+                "cluster_id\tmember_id\tpath\nPSLC-00001\tg1.fna\tg1.fna\nPSLC-00002\tg2.fna\tg2.fna\n",
+                encoding="utf-8",
+            )
+            pre = tmp / "preprocess"
+            pre.mkdir()
+            _write_deterministic_gz(pre / "cds.fasta.gz", b">g1_1\nATGAAA\n")
+            _write_deterministic_gz(pre / "feature_mapping.tsv.gz", b"g1_1\t{'K00001'}\tg1\tPSLC-00001\n")
+            # Only g1 is retained in preprocess/genomes.tsv.gz; g2 was excluded (0 features)
+            _write_deterministic_gz(pre / "genomes.tsv.gz", b"g1\ts3://bucket/inputs/genomes/g1.fna\n")
+
+            harness_nf = tmp / "cloud_modules_probe.nf"
+            harness_nf.write_text(
+                """nextflow.enable.types = true
+include { VERIFY_KOFAM_DB } from './modules/verify_kofam_db.nf'
+include { KOFAM_SCAN } from './modules/kofam_scan.nf'
+include { VERIFY_CHECKM2_DB } from './modules/verify_checkm2_db.nf'
+include { CHECKM2 } from './modules/checkm2.nf'
+include { BUILD_MANIFEST } from './modules/build_manifest.nf'
+include { TETHYS_INDEX } from './modules/tethys_index.nf'
+
+params {
+  outdir: String = 's3://dummy-bucket/results/val1///'
+  use_explicit_pathway: Boolean = true
+}
+
+workflow {
+  arch = channel.value(file('profiles.tar.gz', checkIfExists: true, glob: false))
+  ko = channel.value(file('ko_list', checkIfExists: true, glob: false))
+  kdb = VERIFY_KOFAM_DB(channel.value('s3://dummy-bucket/references/kofam/v1'), arch, ko)
+  scans = channel.of(
+    tuple(file('g1.faa', checkIfExists: true), 'kofamscan'),
+    tuple(file('g2.faa', checkIfExists: true), 'pykofamsearch')
+  ).combine(kdb).map { faa, backend, dir -> tuple(faa, dir, backend) }
+  KOFAM_SCAN(scans, arch, ko)
+
+  dmnd = channel.value(file('frozen.dmnd', checkIfExists: true, glob: false))
+  cdb = VERIFY_CHECKM2_DB(channel.value('s3://dummy-bucket/references/checkm2/frozen.dmnd'), dmnd)
+  cinput = channel.value([file('g1.faa', checkIfExists: true), file('g2.faa', checkIfExists: true)]).combine(cdb)
+  CHECKM2(cinput, dmnd)
+
+  BUILD_MANIFEST(
+    channel.value(['s3://dummy-bucket/inputs/genomes/g1.fna', 's3://dummy-bucket/inputs/genomes/nested/g2.fna']),
+    channel.value([file('g1.ffn', checkIfExists: true), file('g2.ffn', checkIfExists: true)]),
+    channel.value(file('clusters.tsv', checkIfExists: true))
+  )
+
+  pw = channel.value(params.use_explicit_pathway ? file('pathway with spaces.pkl.gz', checkIfExists: true, glob: false) : null)
+  TETHYS_INDEX(
+    channel.value(file('preprocess', checkIfExists: true)),
+    channel.value([file('g1.fna', checkIfExists: true), file('g2.fna', checkIfExists: true)]),
+    pw
+  )
+}
+""",
+                encoding="utf-8",
+            )
+            local_override_cfg = tmp / "cloud_branch_local.config"
+            local_override_cfg.write_text(
+                "profiles { awsbatch { process.executor = 'local'; process.cpus = 1 } }\n"
+                "process.'withName:.*'.publishDir = [enabled: false]\n",
+                encoding="utf-8",
+            )
+
+            hashes_env = {
+                "PATH": f"{mock_bin}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+                "TETHYS_KOFAM_PROFILES_SHA256": sha256_file(archive_path),
+                "TETHYS_KOFAM_KO_LIST_SHA256": sha256_file(ko_list_path),
+                "TETHYS_CHECKM2_SHA256": sha256_file(dmnd_path),
+                "TETHYS_PATHWAY_DB_SHA256": sha256_file(pathway_path),
+            }
+            ok = subprocess.run(
+                [
+                    "nextflow", "run", str(harness_nf),
+                    "-c", str(local_override_cfg),
+                    "-profile", "awsbatch",
+                    "-ansi-log", "false",
+                    "-w", str(tmp / "work_ok"),
+                ],
+                cwd=str(tmp),
+                env=clean_offline_env(hashes_env),
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                timeout=120,
+            )
+            self.assertEqual(ok.returncode, 0, ok.stdout)
+
+            # Verify cloud BUILD_MANIFEST rewrote column 3 to normalized durable S3 URIs without double slashes
+            manifests = list((tmp / "work_ok").glob("*/*/build/tethys/manifest.tsv"))
+            self.assertEqual(len(manifests), 1, manifests)
+            manifest_rows = [
+                line.split("\t")
+                for line in manifests[0].read_text().splitlines()
+                if line.strip()
+            ]
+            self.assertEqual(
+                manifest_rows,
+                [
+                    [
+                        "g1",
+                        "s3://dummy-bucket/inputs/genomes/g1.fna",
+                        "s3://dummy-bucket/results/val1/build/prodigal/g1.ffn",
+                        "PSLC-00001",
+                    ],
+                    [
+                        "g2",
+                        "s3://dummy-bucket/inputs/genomes/nested/g2.fna",
+                        "s3://dummy-bucket/results/val1/build/prodigal/g2.ffn",
+                        "PSLC-00002",
+                    ],
+                ],
+            )
+            self.assertEqual(len(list((tmp / "work_ok").glob("*/*/build/kofam/g1.kofam.tsv"))), 1)
+            self.assertEqual(len(list((tmp / "work_ok").glob("*/*/build/kofam/g2.kofam.tsv"))), 1)
+            self.assertEqual(len(list((tmp / "work_ok").glob("*/*/build/checkm2/quality_report.tsv"))), 1)
+            self.assertEqual(len(list((tmp / "work_ok").glob("*/*/build/tethys/index/config.json"))), 1)
+
+            # R8 / B7 / G-02: when --pathway_db is omitted and packaged resource is absent, TETHYS_INDEX fails offline
+            fake_pkg_root = tmp / "fake_site_packages"
+            (fake_pkg_root / "kegg_pathway_profiler").mkdir(parents=True)
+            (fake_pkg_root / "kegg_pathway_profiler" / "__init__.py").write_text("", encoding="utf-8")
+            missing_pw = subprocess.run(
+                [
+                    "nextflow", "run", str(harness_nf),
+                    "-c", str(local_override_cfg),
+                    "-profile", "awsbatch",
+                    "-ansi-log", "false",
+                    "--use_explicit_pathway", "false",
+                    "-w", str(tmp / "work_missing_pw"),
+                ],
+                cwd=str(tmp),
+                env=clean_offline_env({**hashes_env, "PYTHONPATH": str(fake_pkg_root)}),
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                timeout=120,
+            )
+            self.assertNotEqual(missing_pw.returncode, 0, missing_pw.stdout)
+            self.assertIn("Missing frozen pathway database", missing_pw.stdout)
 
 
 # ---------------------------------------------------------------------------
