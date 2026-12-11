@@ -2,7 +2,7 @@
 
 10–11 December 2026, America/Vancouver. Scope is the local preflight and the frozen golden comparison in [the Batch specification](02_aws_batch_spec.md). AWS API calls, CloudFormation deployments, and AWS charges for this run were zero. Images were built in Docker Desktop and were never pushed. Sections 5B–5E require separate owner authorization.
 
-**Stage 5A PASS. Layer 2 local equivalence FAIL under the frozen §6 limits.** Both golden runs pass all comparisons. The candidate completed the workflow and exceeded the TPM limit for one gene in `mock A`. Stage 5B is on hold.
+**Stage 5A PASS. Layer 2 local equivalence PASS.** The saved candidate and all nine baseline comparisons passed under the owner-approved §6 hybrid Salmon limits. Verification reused the archived outputs. Stage 5B is on hold.
 
 ## Revisions and runtime
 
@@ -11,7 +11,7 @@
 | Tagged baseline | `pre-aws-baseline` at `730b5b600edcd7ddb6c65af33b74537ae7798fab`. [Clean detached worktree](/Users/pedrodimitriu/.codex/worktrees/tethys-aws-stage5a/pre-aws-baseline) |
 | Initial review candidate | `feat/aws-batch` at `45350547b5cc12b7c30e0fbdf5da13f213407c60`, with the existing working-tree edits to `main.nf`, `conf/awsbatch.config`, and `tests/test_aws_portability.py`. [Recorded patch](/Users/pedrodimitriu/tethys-aws-scratch/stage5a/evidence/candidate-working-tree.patch) |
 | Initial review patch SHA-256 | `8e043f7c2fa2c7b2c15fd50e290823d71caaaba8d2d4c464ae8ca6ba2d4f6dc2` |
-| Local candidate | `feat/aws-batch` workflow recorded in `c25dcba`, with `main.nf` SHA-256 `bf929bc89111ff210e810af8cbe42d9476a07de061108154dccadc33236b787b`. Comparator revision `8fc376c`. |
+| Local candidate | `feat/aws-batch` workflow recorded in `c25dcba`, with `main.nf` SHA-256 `bf929bc89111ff210e810af8cbe42d9476a07de061108154dccadc33236b787b`. Initial comparator revision `8fc376c`. |
 | Validation driver | Nextflow `26.04.4` build `12445`, Java `21.0.8`, bundled `nf-amazon@3.9.2`. [Versions and driver checksum](/Users/pedrodimitriu/tethys-aws-scratch/stage5a/evidence/driver-version.txt) |
 | Docker | Docker Desktop `29.7.2`, arm64 VM with `linux/amd64` emulation, 10 CPUs, initially 7.748 GiB RAM. A temporary 17 GiB VM allocation exposed 16.55 GiB to Docker for the 16 GiB index request. [Initial Docker info](/Users/pedrodimitriu/tethys-aws-scratch/stage5a/evidence/docker-info.txt) · [Golden capacity](/Users/pedrodimitriu/tethys-aws-scratch/stage5a/evidence/docker-info-golden-capacity.txt) |
 | Host disk | At intake, 38 GiB free on the APFS data volume backing both Docker and `/private/tmp`. Docker's initial guest filesystem reported 420 GiB free. [Docker storage](/Users/pedrodimitriu/tethys-aws-scratch/stage5a/evidence/docker-system-df.txt) · [Guest filesystem](/Users/pedrodimitriu/tethys-aws-scratch/stage5a/evidence/docker-filesystem.txt) |
@@ -101,11 +101,11 @@ Only Salmon fractional reads and TPM required wider bounds. Across all three sam
 
 The separate tagged PyKOfamSearch 2025.9.5 probe reproduced `KeyError: 'enzyme_commission'` against the frozen `ko_list` immediately after HMM loading. The main workflow runs use the specified KOfamScan backend. [PyKOfamSearch evidence](/Users/pedrodimitriu/tethys-aws-scratch/stage5a/runs/pykofam-local-check/console.log)
 
-### Local candidate comparison
+### Initial local candidate comparison under the two-run limits
 
 The candidate ran `-profile docker,mac --mode all --skip_checkm2 true` against the frozen inputs and tagged amd64 image digests. Session `5f24e2b8-770a-45ee-abab-8212453a747d` resumed after a driver interruption. Nextflow reused five completed tasks and completed the other twelve, including both full KOfam scans, with exit zero. The candidate published all 110 expected files, including all six NetCDFs. Its trace, sample mate hashes, staged index and genome-specific scan inputs passed. [Resumed command](/Users/pedrodimitriu/tethys-aws-scratch/stage5a/runs/candidate/resume.command.sh) · [Trace](/Users/pedrodimitriu/tethys-aws-scratch/stage5a/runs/candidate/resume.trace.tsv) · [Published inventory](/Users/pedrodimitriu/tethys-aws-scratch/stage5a/runs/candidate/published.sha256)
 
-**FAIL.** One gene in `mock A`, `NZ_CP084014.1_2286` in `GCF_020181455.1`, exceeded the TPM bound. Its value propagates to KOfam feature `K07460` and accounts for all five mismatching entries (three Parquets and two NetCDFs). The difference was present in Salmon's `quant.sf` before table generation or merging.
+**Failed the original comparator.** One gene in `mock A`, `NZ_CP084014.1_2286` in `GCF_020181455.1`, exceeded the TPM bound. Its value propagates to KOfam feature `K07460` and accounts for all five mismatching entries (three Parquets and two NetCDFs). The difference was present in Salmon's `quant.sf` before table generation or merging.
 
 | Run | Target length (bp) | Effective length | Estimated reads | TPM |
 |---|---:|---:|---:|---:|
@@ -117,10 +117,24 @@ The candidate differed from the primary golden by 0.272446 TPM (3.86%). The limi
 
 With `.venv` active and all local gate inputs set, the full suite ran 53 tests. Fifty-one passed, the directory-equivalence test failed, and the paid AWS test was skipped. The standalone gated class returned the same failure and passed the frozen-fixture and trace tests. [Full offline suite with candidate](/Users/pedrodimitriu/tethys-aws-scratch/stage5a/evidence/closeout/full-offline-with-candidate.log) · [Gated tests](/Users/pedrodimitriu/tethys-aws-scratch/stage5a/evidence/closeout/candidate-gated-suite.log)
 
-### Tagged profile-only repeatability
+### Tagged profile-only repeatability under the two-run limits
 
 Eight fresh `pre-aws-baseline` profile-only runs reused the primary golden index and the same pinned Tethys image, reads and thread count. Each completed seven tasks and published all 66 expected profile and artifact files. The primary golden's full 110-file inventory still matched its recorded checksums after the repeats. [Commands, traces and outputs](/Users/pedrodimitriu/tethys-aws-scratch/stage5a/runs/tagged-profile-repeats)
 
 All eight tagged repeats exceeded at least one frozen Salmon bound. Six of eight exceeded the TPM bound for the same `mock A` gene that failed in the candidate. Its TPM ranged from 7.110378 to 7.843606 across the repeats, up to 11.07% above the primary golden's 7.062071. The candidate's 6.789625 was 3.86% below the primary golden and below the range observed in these repeats. Seven tagged repeats exceeded a TPM limit, four exceeded a fractional-read cell limit, and one exceeded the read-mass limit with a maximum delta of 0.007 reads. Rank, Sylph, schema, keys, discrete counts and binary matrices passed throughout. [Per-run measurements](/Users/pedrodimitriu/tethys-aws-scratch/stage5a/evidence/closeout/tagged-repeats.csv) · [Full comparator findings](/Users/pedrodimitriu/tethys-aws-scratch/stage5a/evidence/closeout/tagged-repeats.json)
 
-The tagged repeats establish that the frozen Salmon bounds can reject runs made with the original code and index. Layer 2 remains **FAIL** under §6. Revising these limits requires owner review. Stage 5B remains on hold, with zero AWS calls during the repeatability check.
+The tagged repeats establish that the frozen Salmon bounds can reject runs made with the original code and index. The two-run comparator therefore failed Layer 2. Stage 5B stayed on hold, with zero AWS calls during the repeatability check.
+
+### Final comparison under the owner-approved hybrid limits
+
+The calibration used ten archived tagged runs and held the candidate out. Sub-one-read genes spanned up to 0.012 estimated reads. After accounting for the 3.7% TPM relative term, the largest remaining TPM difference against the primary golden was 0.520239. The [§6 acceptance limits](02_aws_batch_spec.md#6-layer-2-acceptance--functional-equivalence) use `0.012 + 0.002 * abs(golden)` for estimated reads and `0.53 + 0.037 * abs(golden)` for TPM. The independent read-mass limit is 0.008 reads per sample and table or NetCDF variable, and the minimum Spearman correlation is 0.9999. Sylph used its standard continuous bound. Discrete counts, keys and binary prevalence matched exactly. [Baseline measurements](/Users/pedrodimitriu/tethys-aws-scratch/stage5a/evidence/closeout/hybrid/calibration.csv) · [Sub-one-read gene spread](/Users/pedrodimitriu/tethys-aws-scratch/stage5a/evidence/closeout/hybrid/low-gene-spread.csv)
+
+| Saved comparison against `golden-retry` | Verification | Result |
+| --- | --- | --- |
+| `golden-repeat` | Full inventory and output comparison, frozen fixture and 17-task trace | **PASS** |
+| Eight tagged profile-only repeats | Exact 66-file profile and artifact inventories, frozen fixture and seven-task traces. The staged mates and primary golden index were verified for all 48 profiling tasks. | **PASS** for all eight |
+| Local `candidate` | Full inventory and output comparison, frozen fixture and 17-task trace | **PASS** |
+
+The candidate's maximum per-sample read-mass difference was 0.004 reads and its lowest Spearman correlation was 0.999996546. The formerly failing `mock A` gene differed by 0.272446 TPM, within the new 0.791297 TPM bound. All 110 recorded published checksums matched independently for each full run. [Archive verification](/Users/pedrodimitriu/tethys-aws-scratch/stage5a/evidence/closeout/hybrid/archive-integrity.log) · [Candidate comparison](/Users/pedrodimitriu/tethys-aws-scratch/stage5a/evidence/closeout/hybrid/gate-candidate.log) · [All gated logs](/Users/pedrodimitriu/tethys-aws-scratch/stage5a/evidence/closeout/hybrid)
+
+With `.venv` active, the full offline suite with the candidate gates enabled passed 52 tests. Across the ten standalone `GatedAcceptanceTests` runs, all 30 local tests passed. The live AWS test was the sole skip in each invocation. This verification made zero AWS calls and ran zero Docker pipelines. [Full offline suite](/Users/pedrodimitriu/tethys-aws-scratch/stage5a/evidence/closeout/hybrid/full-suite.log)

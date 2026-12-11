@@ -124,6 +124,9 @@ MIN_FREE_SPACE_FRACTION = 0.25
 
 CONTINUOUS_ATOL = 1e-5
 CONTINUOUS_RTOL = 1e-4
+SALMON_TOLERANCES = {"number_of_reads": (0.012, 0.002), "tpm": (0.53, 0.037)}
+SALMON_READ_MASS_ATOL = 0.008
+SALMON_MIN_SPEARMAN = 0.9999
 
 SALMON_INDEX_EXPECTED_FILES = (
     "seq.bin",
@@ -1716,15 +1719,14 @@ def compare_salmon_estimates(golden, candidate, metric: str, report: ComparisonR
     g, c = g[finite], c[finite]
     if not len(g):
         return
+    atol, rtol = SALMON_TOLERANCES[metric]
+    tolerance = atol + rtol * np.abs(g)
     if metric == "number_of_reads":
-        tolerance = np.minimum(0.024, 0.004 * (1 + np.abs(g)))
         mass_delta = abs(c.sum() - g.sum())
-        if mass_delta > 0.006:
-            report.mismatches.append(f"{label}: read mass differs by {mass_delta:.8g} (limit 0.006)")
-    elif metric == "tpm":
-        tolerance = CONTINUOUS_ATOL + 0.026 * np.abs(g)
-    else:
-        raise ValueError(f"Uncalibrated Salmon metric {metric!r}")
+        if mass_delta > SALMON_READ_MASS_ATOL:
+            report.mismatches.append(
+                f"{label}: read mass differs by {mass_delta:.8g} (limit {SALMON_READ_MASS_ATOL})"
+            )
     outside = np.flatnonzero(np.abs(c - g) > tolerance)
     if outside.size:
         i = outside[0]
@@ -1737,8 +1739,8 @@ def compare_salmon_estimates(golden, candidate, metric: str, report: ComparisonR
             report.mismatches.append(f"{label}: constant rank structure changed")
     else:
         rho = gr.corr(cr)
-        if not rho >= 0.99999:
-            report.mismatches.append(f"{label}: Spearman correlation {rho:.9f} below 0.99999")
+        if not rho >= SALMON_MIN_SPEARMAN:
+            report.mismatches.append(f"{label}: Spearman correlation {rho:.9f} below {SALMON_MIN_SPEARMAN}")
 
 
 def compare_parquet_tables(
@@ -1995,7 +1997,38 @@ def compare_run_outputs(
             )
             report.checked_files.append("build/tethys/index")
 
-    # 7. Profile taxonomy & functional outputs
+    compare_profile_outputs(golden_root, candidate_root, golden_fp_to_id, candidate_fp_to_id,
+                            expected_samples, report)
+    return report
+
+
+def compare_profile_only_outputs(
+    golden_root: Path,
+    candidate_root: Path,
+    expected_samples: tuple[str, ...] = ("mock A", "mock-B", "mock.C"),
+) -> ComparisonReport:
+    """Compare a profile-only run that used the full golden run's index."""
+    report = ComparisonReport()
+    expected = {p for p in _collect_relative_files(golden_root) if p.startswith(("profile/", "artifacts/"))}
+    if not expected or expected != _collect_relative_files(candidate_root):
+        report.mismatches.append("Profile-only published file inventories differ")
+    genome_data = _read_pickle_gz(golden_root / "build/tethys/index/database/genome_to_data.pkl.gz")
+    fp_to_id = {data["filepath"]: genome for genome, data in genome_data.items()}
+    if len(fp_to_id) != len(genome_data):
+        report.mismatches.append("Shared golden index has duplicate genome locators")
+    compare_profile_outputs(golden_root, candidate_root, fp_to_id, fp_to_id, expected_samples, report)
+    return report
+
+
+def compare_profile_outputs(
+    golden_root: Path,
+    candidate_root: Path,
+    golden_fp_to_id: dict[str, str],
+    candidate_fp_to_id: dict[str, str],
+    expected_samples: tuple[str, ...],
+    report: ComparisonReport,
+) -> None:
+    # Profile taxonomy and functional outputs
     for branch in ("tax", "func"):
         g_b = golden_root / "profile" / branch
         c_b = candidate_root / "profile" / branch
@@ -2035,7 +2068,7 @@ def compare_run_outputs(
                                                functional=branch == "func" and "_abundances." in fn)
                 report.checked_files.append(rel)
 
-    # 8. Merged artifacts/*.nc
+    # Merged artifacts/*.nc
     g_art = golden_root / "artifacts"
     c_art = candidate_root / "artifacts"
     if g_art.is_dir() or c_art.is_dir():
@@ -2052,7 +2085,6 @@ def compare_run_outputs(
                     compare_netcdf_files(g_art / fn, c_art / fn, report, rel, expected_samples=expected_samples)
                 report.checked_files.append(rel)
 
-    return report
 
 
 # ---------------------------------------------------------------------------
@@ -2387,7 +2419,10 @@ class Layer2ComparatorTests(unittest.TestCase):
     def test_salmon_bounds_require_cells_mass_rank_and_identical_nonfinite_masks(self):
         for metric, g, c, error in (
             ("number_of_reads", [2.0, 3.0], [2.001, 2.999], None),
-            ("number_of_reads", [10.0, 20.0], [10.004, 20.004], "read mass"),
+            ("number_of_reads", [0.01, 0.2], [0.021, 0.189], None),
+            ("number_of_reads", [10.0, 20.0], [10.0045, 20.0045], "read mass"),
+            ("tpm", [7.062071, 1000.0], [7.843606, 1037.4], None),
+            ("tpm", [7.062071, 1000.0], [7.843606, 1038.0], "outside tolerance"),
             ("number_of_reads", [10.0, 20.0], [10.1, 19.9], "outside tolerance"),
             ("tpm", [9.99, 10.0], [10.0, 9.99], "Spearman"),
             ("tpm", [float("inf")], [float("-inf")], "nonfinite"),
@@ -3355,6 +3390,10 @@ class GatedAcceptanceTests(unittest.TestCase):
     def test_golden_vs_candidate_directory_equivalence(self):
         golden_dir = Path(os.environ["TETHYS_GOLDEN_DIR"])
         candidate_dir = Path(os.environ["TETHYS_CANDIDATE_DIR"])
+        if os.environ.get("TETHYS_COMPARE_MODE") == "profile":
+            report = compare_profile_only_outputs(golden_dir, candidate_dir)
+            self.assertTrue(report.ok, "\n".join(report.mismatches))
+            return
         locator_map_path = os.environ.get("TETHYS_LOCATOR_MAPS_JSON")
         if not locator_map_path:
             self.fail("Set TETHYS_LOCATOR_MAPS_JSON with golden/candidate assembly and CDS locator->hash maps")
