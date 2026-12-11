@@ -1082,13 +1082,13 @@ def compare_discrete_value(golden: Any, candidate: Any, label: str = "") -> str 
             return None
         return f"{label}: boolean mismatch (golden={golden!r}, candidate={candidate!r})"
     if isinstance(golden, (int, float)) and isinstance(candidate, (int, float)):
-        g_nan = math.isnan(float(golden))
-        c_nan = math.isnan(float(candidate))
+        g_nan = isinstance(golden, float) and math.isnan(golden)
+        c_nan = isinstance(candidate, float) and math.isnan(candidate)
         if g_nan or c_nan:
             if g_nan and c_nan:
                 return None
             return f"{label}: NaN mismatch in discrete field (golden={golden!r}, candidate={candidate!r})"
-        if float(golden) == float(candidate):
+        if golden == candidate:
             return None
         return f"{label}: discrete mismatch (golden={golden!r}, candidate={candidate!r})"
     if str(golden) == str(candidate):
@@ -2342,6 +2342,7 @@ class Layer2ComparatorTests(unittest.TestCase):
         # Discrete: exact equality even as floats, never rounded
         self.assertIsNone(compare_discrete_value(5.0, 5, "exact_float_int"))
         self.assertIsNotNone(compare_discrete_value(5.0, 5.000001, "no_rounding"))
+        self.assertIsNotNone(compare_discrete_value(2**53, 2**53 + 1, "distinct_int64_counts"))
 
     def test_md5_producer_relative_and_directory_relative_keys(self):
         with tempfile.TemporaryDirectory() as tmp:
