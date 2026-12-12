@@ -29,3 +29,14 @@ The [transport attempt](05_validation_report.md#stage-5b-transport-attempt) reus
 | tethys | `ce739581-ba6e-42a8-b983-dd828104ae8c` | 0 | 0 |
 
 The request for 8 desired vCPUs resulted in zero EC2, gp3 and public IPv4 minutes. No job logs or canary objects were produced. Estimated worker cost was **$0.00**. Cumulative Stage 5B spend through this drain is estimated at **under $0.01 of $2.00** including the retained images and S3 inspection requests. The ECR storage estimate above continues while the images remain stored. The two checkpoints are cumulative and should not be added together.
+
+## 12 December 2026 · Paid-plan attempt
+
+The [Paid-plan attempt](05_validation_report.md#stage-5b-paid-plan-attempt) refreshed Linux Spot prices for the two permitted instance types. The observed range was **$0.1140–$0.1708 per instance-hour**. At the high rate, 200 GiB of gp3 and one public IPv4 bring the estimate to **$0.198 per worker-hour**. Allowing two workers for one hour, including drain, plus a $0.15 reserve for storage, requests and logs gave a pre-submit estimate of **$0.55** against the **$2.00** ceiling. [EC2 Spot pricing](https://aws.amazon.com/ec2/spot/pricing/) · [EBS pricing](https://aws.amazon.com/ebs/pricing/) · [VPC pricing](https://aws.amazon.com/vpc/pricing/)
+
+| Probe | Batch job ID | Execution attempts | Instance-minutes |
+| --- | --- | ---: | ---: |
+| build | `7d5b8b3f-f514-4592-b1f3-cbbd78bce308` | 0 | 0 |
+| tethys | `c1c6b427-5ed6-4872-be0a-84e6bcfec8a9` | 0 | 0 |
+
+Both jobs were cancelled before startup. Measured worker usage was **0 instance-minutes, 0 gp3 volume-minutes and 0 public IPv4 address-minutes**, at an estimated **$0.00**. No probe logs or canary objects were produced. Approximately one more day of retained ECR storage added about $0.003. Including S3 inspection requests, cumulative Stage 5B spend is estimated at **under $0.02 of $2.00** before credits. Charges have not been reconciled to a billing statement. [ECR pricing](https://aws.amazon.com/ecr/pricing/) · [S3 pricing](https://aws.amazon.com/s3/pricing/)

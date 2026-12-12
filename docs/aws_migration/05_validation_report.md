@@ -182,3 +182,31 @@ The shutdown script began polling at 00:00:59 UTC on 12 December. It disabled th
 | 00:04:16 | 0 | 0 | 0 / 0 | 0 / 0 | 0 | 0 / 0 |
 
 **Open checks.** Neither job started, so there were no live ECS capacity, filesystem, root volume, CloudWatch delivery or S3 checksum measurements. The deliberate failure, timeout, running-job termination and scale-in from a live worker remain untested. The queue remains disabled pending owner review.
+
+## Stage 5B Paid-plan attempt
+
+**12 December 2026, Vancouver · STOPPED under the fail-fast rule.** AWS reported `PAID / ACTIVE` and an applied quota of 32 Standard Spot vCPUs in `us-west-2`. The existing CloudFormation stack was `CREATE_COMPLETE`. Its dedicated queue was enabled at 23:36:11 UTC and still mapped exclusively to the existing managed Spot compute environment. The environment had `minvCpus=0`, `maxvCpus=8`, and only `m6i.2xlarge` and `m6a.2xlarge`.
+
+| Image | Batch job ID | Last active state | Shutdown action | Terminal status | Attempts |
+| --- | --- | --- | --- | --- | --- |
+| build | `7d5b8b3f-f514-4592-b1f3-cbbd78bce308` | RUNNABLE | `cancel-job` | FAILED, operator cancellation | 0 |
+| tethys | `c1c6b427-5ed6-4872-be0a-84e6bcfec8a9` | RUNNABLE | `cancel-job` | FAILED, operator cancellation | 0 |
+
+The registered definitions and Batch descriptions matched the pinned digests, task role, CloudWatch destination, 1 vCPU, 1,024 MiB, no host mounts, and a 300-second timeout. The command and S3 target matched the submission overrides. The definitions and submissions allowed two total attempts, with RETRY only for a `Host EC2*` status and EXIT for other reasons. The local bounded retry test passed.
+
+At 23:36:26 UTC, the AWS CLI returned the following credential-acquisition error during `batch describe-jobs` in a concurrent monitoring poll. The operator stopped submissions and invoked `infra/awsbatch/emergency-shutdown.sh`.
+
+```text
+aws: [ERROR]: An error occurred (429) when calling the CreateOAuth2Token operation (reached max retries: 0): Rate exceeded.
+```
+
+The script disabled the queue, cancelled both jobs and finished at 23:38:44 UTC, 2 minutes 18 seconds after shutdown began. Both jobs reached terminal FAILED with the operator cancellation reason. The script waited 60 seconds between polls. Each of the two qualifying polls found the queue disabled and SUBMITTED, PENDING, RUNNABLE, STARTING and RUNNING empty.
+
+| Poll start (UTC) | Active jobs | Desired vCPUs | ECS ACTIVE / DRAINING | EC2 pending / running | Worker volumes | Worker interfaces / public IPv4s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 23:37:34 | 0 | 0 | 0 / 0 | 0 / 0 | 0 | 0 / 0 |
+| 23:38:39 | 0 | 0 | 0 / 0 | 0 / 0 | 0 | 0 / 0 |
+
+The queue remained disabled. Cleanup verified `scratch-canary/` was empty, removed the expiring canary IAM grant and deregistered both probe definitions. Private evidence is in `~/tethys-aws-scratch/stage5b/paid-plan-2026-12-12/`.
+
+No instance type was observed and no ECS CPU or memory registered. Both jobs stopped before container startup, so the live root volume, guest memory, filesystem free space, mounts, writable scratch, CloudWatch delivery and S3 round trips were unverified. The deliberate failure, timeout and live termination probes remain open. Stage 5C remains gated. [Cost ledger](06_cost_ledger.md#12-december-2026--paid-plan-attempt)
