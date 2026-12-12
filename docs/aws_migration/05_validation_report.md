@@ -2,7 +2,7 @@
 
 10–11 December 2026, America/Vancouver. The local preflight and frozen golden comparison in [the Batch specification](02_aws_batch_spec.md) used Docker Desktop and incurred no AWS calls or charges. The separate Stage 5B deployment is recorded [below](#stage-5b-deployment-checkpoint).
 
-**Stage 5A PASS. Layer 2 local equivalence PASS.** The saved candidate and all nine baseline comparisons passed under the owner-approved §6 hybrid Salmon limits. Verification reused the archived outputs. **Stage 5B paused before job submission** pending a regional Spot quota increase. Stages 5C–5E remain unauthorized.
+**Stage 5A PASS. Layer 2 local equivalence PASS.** The saved candidate and all nine baseline comparisons passed under the owner-approved §6 hybrid Salmon limits. Verification reused the archived outputs. **Stage 5B paused for account plan review.** The [two transport jobs](#stage-5b-transport-attempt) were cancelled before execution. Stages 5C–5E remain unauthorized.
 
 ## Revisions and runtime
 
@@ -159,4 +159,26 @@ The shutdown log in `~/tethys-aws-scratch/stage5b/pause.log` records a 60-second
 | 23:45:55 | 0 | 0 | 0 / 0 | 0 / 0 | 0 | 0 / 0 |
 | 23:47:01 | 0 | 0 | 0 / 0 | 0 / 0 | 0 | 0 / 0 |
 
-**Remaining Stage 5B checks.** Confirm quota approval and applied capacity before re-enabling the queue. The stack task role currently allows writes only under work and results. The requested top-level `scratch-canary/` prefix needs scoped temporary list and object access for the task role. No temporary grant was applied. Both transport probes, live capacity and disk measurements, log delivery, recursive checksums, failure and timeout probes, live cancellation and termination, and post-worker drain verification remain open. Stage 5C requires separate owner authorization.
+## Stage 5B transport attempt
+
+**11 December 2026, Vancouver · PAUSED.** On resumption, both Service Quotas reads converged on 32 applied Standard Spot vCPUs in us-west-2. The existing compute environment retained its maximum of 8. The existing stack and private amd64 pins were reused. Neither image was rebuilt or pushed again.
+
+Both probes were submitted on 11 December at 23:55:04 UTC. Batch requested 8 vCPUs. The jobs remained RUNNABLE with no Batch status reason. Auto Scaling first reported `InvalidParameterCombination` at 23:58:02 UTC and repeated the same rejection. The AWS account plan API reported `FREE`, and EC2 reported `FreeTierEligible=false` for both authorized shapes. See [EC2 Free Tier eligibility](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/ec2-free-tier-usage.html). The owner requested an early drain while reviewing the plan. No account settings or instance choices were changed.
+
+| Image | Batch job ID | Last active state | Shutdown action | Terminal status | Attempts |
+| --- | --- | --- | --- | --- | ---: |
+| build | `3b8e2247-2ffc-400f-8b3d-5ade3d2692df` | RUNNABLE | `cancel-job` | FAILED, operator cancellation | 0 |
+| tethys | `ce739581-ba6e-42a8-b983-dd828104ae8c` | RUNNABLE | `cancel-job` | FAILED, operator cancellation | 0 |
+
+The registered definitions and submitted jobs matched the expected image digests, task role, CloudWatch log group, 1 vCPU, 1,024 MiB, no host mounts and a 300-second timeout. The command and target prefix matched the submitted overrides. Both retry strategies allowed two total attempts with RETRY only for `Host EC2*` and EXIT for other reasons. The local bounded retry simulation passed. No Nextflow run, dataset upload or Stage 5C work occurred.
+
+The shutdown script began polling at 00:00:59 UTC on 12 December. It disabled the queue and cancelled both jobs. Their terminal reasons matched the shutdown request. The first poll still showed 8 desired vCPUs and did not count toward the two zero checks. The two temporary job definitions were deregistered, the expiring canary permission was removed and `scratch-canary/` was empty. Private evidence is in `~/tethys-aws-scratch/stage5b/probes/`.
+
+**Drain verified.** The script waited 60 seconds between checks and exited successfully. Both polls below found the queue disabled with SUBMITTED, PENDING, RUNNABLE, STARTING and RUNNING empty. A separate read confirmed a valid disabled queue, exactly the two cancelled jobs in its history and zero desired and actual Auto Scaling capacity. The [ledger](06_cost_ledger.md) records zero instance-minutes.
+
+| Poll start (12 December UTC) | Active jobs | Desired vCPUs | ECS ACTIVE / DRAINING | EC2 pending / running | Worker volumes | Worker interfaces / public IPv4s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 00:03:11 | 0 | 0 | 0 / 0 | 0 / 0 | 0 | 0 / 0 |
+| 00:04:16 | 0 | 0 | 0 / 0 | 0 / 0 | 0 | 0 / 0 |
+
+**Open checks.** Neither job started, so there were no live ECS capacity, filesystem, root volume, CloudWatch delivery or S3 checksum measurements. The deliberate failure, timeout, running-job termination and scale-in from a live worker remain untested. The queue remains disabled pending owner review.

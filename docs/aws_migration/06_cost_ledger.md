@@ -18,3 +18,14 @@ The owner authorized **$2.00** for Stage 5B in `us-west-2`. Stage 5A and the loc
 The preflight Spot price snapshot across four AZs ranged from $0.1130 to $0.1705 per instance-hour for the two allowed types. Budgeting [gp3](https://aws.amazon.com/ebs/pricing/) at $0.08/GB-month over 720 hours and [public IPv4](https://aws.amazon.com/vpc/pricing/) at $0.005/hour gives $0.198 per worker-hour at the observed high rate. Allowing for one extra worker, two workers for one hour including drain would cost about $0.40. This is a projection. No compute was purchased.
 
 Refresh Spot prices and allow for storage, [S3 requests](https://aws.amazon.com/s3/pricing/), [logs](https://aws.amazon.com/cloudwatch/pricing/) and drain time before submitting. Keep the CE maximum at 8 vCPUs. Inspect stalled RUNNABLE jobs at 20 minutes and begin shutdown at 30 minutes unresolved, or sooner if projected spend threatens the ceiling.
+
+## 11 December 2026 · Early drain after the two transport submissions
+
+The [transport attempt](05_validation_report.md#stage-5b-transport-attempt) reused the deployed stack and both stored images. The price check still ranged from $0.1130 to $0.1705 per instance-hour. Auto Scaling rejected the worker launches under the account plan. Both jobs were cancelled before execution.
+
+| Probe | Batch job ID | Execution attempts | Instance-minutes |
+| --- | --- | ---: | ---: |
+| build | `3b8e2247-2ffc-400f-8b3d-5ade3d2692df` | 0 | 0 |
+| tethys | `ce739581-ba6e-42a8-b983-dd828104ae8c` | 0 | 0 |
+
+The request for 8 desired vCPUs resulted in zero EC2, gp3 and public IPv4 minutes. No job logs or canary objects were produced. Estimated worker cost was **$0.00**. Cumulative Stage 5B spend through this drain is estimated at **under $0.01 of $2.00** including the retained images and S3 inspection requests. The ECR storage estimate above continues while the images remain stored. The two checkpoints are cumulative and should not be added together.
