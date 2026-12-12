@@ -40,3 +40,27 @@ The [Paid-plan attempt](05_validation_report.md#stage-5b-paid-plan-attempt) refr
 | tethys | `c1c6b427-5ed6-4872-be0a-84e6bcfec8a9` | 0 | 0 |
 
 Both jobs were cancelled before startup. Measured worker usage was **0 instance-minutes, 0 gp3 volume-minutes and 0 public IPv4 address-minutes**, at an estimated **$0.00**. No probe logs or canary objects were produced. Approximately one more day of retained ECR storage added about $0.003. Including S3 inspection requests, cumulative Stage 5B spend is estimated at **under $0.02 of $2.00** before credits. Charges have not been reconciled to a billing statement. [ECR pricing](https://aws.amazon.com/ecr/pricing/) · [S3 pricing](https://aws.amazon.com/s3/pricing/)
+
+## 12 December 2026 · Sequential polling rerun
+
+The [rerun](05_validation_report.md#stage-5b-sequential-polling-rerun) refreshed Spot prices at **$0.1140–$0.1708 per instance-hour** for the two allowed types. The pre-submit allowance was **$0.55** for two workers for one hour, including drain, 200 GiB gp3 roots, public IPv4 and a $0.15 reserve for storage, requests and logs. The prior cumulative estimate was under $0.02. [EC2 Spot pricing](https://aws.amazon.com/ec2/spot/pricing/) · [EBS pricing](https://aws.amazon.com/ebs/pricing/) · [VPC pricing](https://aws.amazon.com/vpc/pricing/)
+
+| Probe | Batch job ID | Execution attempts | Container elapsed |
+| --- | --- | ---: | ---: |
+| build | `b00d2052-2302-4744-827e-91b189992ff0` | 1 | 28.044 s |
+| tethys | `7e166f5f-20d1-4b8d-89db-90bd67932364` | 1 | 27.938 s |
+| Deliberate failure | `c85a1c5d-4a09-4fa1-ba52-fbc37fbab34f` | 1 | 0.116 s |
+| Timeout | `73a91042-967b-482c-8b36-d0245b161fbf` | 1 | 95.535 s |
+| Live sleep | `207522fa-dec9-47f2-86df-df58b05042f9` | 1 | 47.367 s |
+| Queued canary | `b0f863a8-66b3-43f9-a5f1-a16f83adbfeb` | 0 | 0 s |
+
+One `m6a.2xlarge` in `us-west-2b` served the entire rerun. EC2 recorded launch at 23:46:20 UTC and Auto Scaling recorded successful termination at 23:53:25 UTC, for **7.08 elapsed instance-minutes**. The first qualifying zero-capacity poll started at 23:54:03 UTC, giving a conservative 7.72-minute bound for the worker's root volume and public IPv4 lifetime.
+
+| Item | Usage and rate | Estimated cost |
+| --- | --- | ---: |
+| EC2 Spot | 7.08 instance-minutes at $0.1694/hour | $0.0200 |
+| gp3 root | Up to 7.72 volume-minutes at $0.08/GiB-month, 200 GiB, 3,000 IOPS, 125 MiB/s | $0.0029 |
+| Public IPv4 | Up to 7.72 address-minutes at $0.005/hour | $0.0007 |
+| S3, CloudWatch and incremental ECR storage | Six canary objects, 264 bytes total, and about 8.3 kB of retrieved logs. Both ECR images remain stored | < $0.001 |
+
+Estimated rerun spend was **under $0.03**, with **under $0.05 cumulative Stage 5B spend of the $2.00 ceiling**. These figures are before credits and have not been reconciled to a billing statement. [S3 pricing](https://aws.amazon.com/s3/pricing/) · [CloudWatch pricing](https://aws.amazon.com/cloudwatch/pricing/) · [ECR pricing](https://aws.amazon.com/ecr/pricing/)

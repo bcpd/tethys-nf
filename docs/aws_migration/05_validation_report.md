@@ -210,3 +210,47 @@ The script disabled the queue, cancelled both jobs and finished at 23:38:44 UTC,
 The queue remained disabled. Cleanup verified `scratch-canary/` was empty, removed the expiring canary IAM grant and deregistered both probe definitions. Private evidence is in `~/tethys-aws-scratch/stage5b/paid-plan-2026-12-12/`.
 
 No instance type was observed and no ECS CPU or memory registered. Both jobs stopped before container startup, so the live root volume, guest memory, filesystem free space, mounts, writable scratch, CloudWatch delivery and S3 round trips were unverified. The deliberate failure, timeout and live termination probes remain open. Stage 5C remains gated. [Cost ledger](06_cost_ledger.md#12-december-2026--paid-plan-attempt)
+
+## Stage 5B sequential polling rerun
+
+**12 December 2026, Vancouver.** The rerun used the existing stack and the same two pinned ECR digests. AWS reported `PAID / ACTIVE` and 32 applied Standard Spot vCPUs in `us-west-2`. The operator warmed the AWS session with STS at 23:44:55 UTC before queue enablement. Each monitoring round used one AWS CLI command at a time, with a 17-second minimum between rounds. Read-only calls could retry `429 CreateOAuth2Token` twice, with a 15-second wait per retry.
+
+The queue was `ENABLED / VALID` at 23:45:13 UTC, with one managed Spot compute environment and `minvCpus=0`, `maxvCpus=8`. Its two configured types were `m6i.2xlarge` and `m6a.2xlarge`. Spot selected an `m6a.2xlarge`. The worker registered 8,192 CPU units and 31,358 MiB. With a single 1-vCPU, 1,024-MiB job assigned, ECS reported 7,168 CPU units and 30,334 MiB remaining. The worker's `/dev/xvda` was a 200 GiB encrypted gp3 root volume with delete-on-termination.
+
+### Transport and storage
+
+| Pinned image | Batch job ID | Status and attempts | `uname -m` | `free -h` total / available | `df -h "$PWD" /tmp` total / free | CloudWatch events |
+| --- | --- | --- | --- | --- | --- | ---: |
+| build | `b00d2052-2302-4744-827e-91b189992ff0` | SUCCEEDED, 1 attempt, exit 0 | `x86_64` | 30 GiB / 29 GiB | 200 GiB / 195 GiB on both paths | 44 |
+| tethys | `7e166f5f-20d1-4b8d-89db-90bd67932364` | SUCCEEDED, 1 attempt, exit 0 | `x86_64` | 30 GiB / 29 GiB | 200 GiB / 194 GiB on both paths | 44 |
+
+ECS reported the expected image digest for each task. Both containers logged `/proc/mounts`, which showed a root overlay backed by Docker's host storage. Both wrote to `/tmp`. The lowest measured free space was 202,622,136 KiB of 209,637,356 KiB. Each probe uploaded and downloaded a single file, then recursively copied a two-file directory through S3. SHA-256 matched for the returned single file and both recursive files, including a path containing spaces. The driver also matched each logged hash to the expected canary payload derived from that job ID. The shared `scratch-canary/` prefix held six objects totaling 264 bytes before cleanup.
+
+The registered definitions and submitted jobs matched §3 on the two image pins, stack task role, CloudWatch destination, and absence of host mounts. Each requested 1 vCPU and 1,024 MiB. Transport used a 300-second timeout. The retry strategy in both definitions and submissions had two total attempts, with RETRY for `Host EC2*` only and EXIT for other outcomes. The submitted command, environment and timeout overrides matched Batch's job descriptions. The local retry simulation passed for qualifying host loss and the one-retry bound. The AWS profile specifies `maxRetries=0` and `maxSpotAttempts=2`.
+
+### Failure and timeout
+
+| Probe | Batch job ID | Attempt timeout | Terminal status | Attempts | Container elapsed |
+| --- | --- | ---: | --- | ---: | ---: |
+| Deliberate `exit 1` | `c85a1c5d-4a09-4fa1-ba52-fbc37fbab34f` | 120 s | FAILED, exit 1 | 1 | 0.116 s |
+| `sleep 120` | `73a91042-967b-482c-8b36-d0245b161fbf` | 60 s | FAILED, exit 137 | 1 | 95.535 s |
+
+CloudWatch captured each probe's start marker. Batch reported `Job attempt duration exceeded timeout` for the second probe. Both jobs reached terminal state without resubmission. [AWS job timeouts](https://docs.aws.amazon.com/batch/latest/userguide/job_timeouts.html)
+
+### Live shutdown and scale-to-zero
+
+The shutdown script started at 23:51:46 UTC with one RUNNING sleep probe and one PENDING probe that depended on it. AWS accepted `cancel-job` for the PENDING job and `terminate-job` for the RUNNING job. Batch reported `Dependent Job failed` for the PENDING job after terminating its prerequisite. The PENDING job never started a container. [AWS Batch CancelJob](https://docs.aws.amazon.com/cli/latest/reference/batch/cancel-job.html)
+
+| Probe | Batch job ID | State at shutdown | Script action | Terminal status | Attempts |
+| --- | --- | --- | --- | --- | ---: |
+| Queued canary | `b0f863a8-66b3-43f9-a5f1-a16f83adbfeb` | PENDING | `cancel-job` | FAILED, dependent job failed | 0 |
+| Live sleep | `207522fa-dec9-47f2-86df-df58b05042f9` | RUNNING | `terminate-job` | FAILED, operator termination, exit 137 | 1 |
+
+The script finished successfully at 23:55:15 UTC after 3 minutes 29 seconds. Each qualifying poll found a disabled queue with SUBMITTED, PENDING, RUNNABLE, STARTING and RUNNING empty. The script waited 60 seconds between polls.
+
+| Poll start (UTC) | Active jobs | Desired vCPUs | ECS ACTIVE / DRAINING | EC2 pending / running | Worker volumes | Worker interfaces / public IPv4s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 23:54:03 | 0 | 0 | 0 / 0 | 0 / 0 | 0 | 0 / 0 |
+| 23:55:09 | 0 | 0 | 0 / 0 | 0 / 0 | 0 | 0 / 0 |
+
+The worker was confirmed terminated after **7.08 elapsed instance-minutes** from EC2 launch to the successful Auto Scaling termination record. Cleanup removed six canary objects and verified an empty prefix, removed the temporary canary grant, and deregistered both probe definitions. No OAuth2 throttle occurred during the sequential rerun. Private evidence is in `~/tethys-aws-scratch/stage5b/sequential-polling-2026-12-12/`. Estimated cumulative Stage 5B spend is **under $0.05 of $2.00**. This completes the authorized Stage 5B probes. Stage 5C requires separate authorization. [Cost ledger](06_cost_ledger.md#12-december-2026--sequential-polling-rerun)
