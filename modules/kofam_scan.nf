@@ -12,6 +12,8 @@ process KOFAM_SCAN {
 
   input:
   tuple(faa: Path, kofam_dir: String, annotation_backend: String)
+  profiles_archive: Path?
+  ko_list: Path?
 
   output:
   kofam: Path = file("build/kofam/${faa.baseName}.kofam.tsv")
@@ -24,7 +26,7 @@ process KOFAM_SCAN {
   def faaPathEsc = shellQuote(faa.toString())
   def sampleId = faa.baseName
   def outdirEsc = shellQuote(outdir)
-  def stubFlag = new File("${kofam_dir}/.stub").exists()
+  def stubFlag = !profiles_archive && new File("${kofam_dir}/.stub").exists()
 
   if( stubFlag ) {
     return """
@@ -34,6 +36,12 @@ process KOFAM_SCAN {
     printf "id_gene\tid_feature\n%s\tK00000\n" '${sampleId}' > '${outdirEsc}/${sampleId}.kofam.tsv'
     """.stripIndent()
   }
+
+  def stageRelease = profiles_archive ? """
+    mkdir -p '${kofamDirEsc}'
+    tar -xzf profiles.tar.gz -C '${kofamDirEsc}'
+    cp ko_list '${kofamDirEsc}/ko_list'
+  """ : ''
 
   def runPyKofam = """
     if command -v pykofamsearch >/dev/null 2>&1; then
@@ -71,6 +79,7 @@ process KOFAM_SCAN {
 
   mkdir -p '${outdirEsc}'
 
+  ${stageRelease}
   echo "[KOFAM] Using ${backend} backend for ${sampleId}" >&2
 
   ${backend == 'pykofamsearch' ? runPyKofam : runExecAnnotation}

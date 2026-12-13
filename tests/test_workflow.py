@@ -1,3 +1,4 @@
+import csv
 import os
 import shutil
 import subprocess
@@ -247,24 +248,7 @@ class WorkflowTests(unittest.TestCase):
             "--samplesheet", str(self.sheet), expected_error="is empty.",
         )
 
-    def test_checkm2_reads_staged_proteins_and_database_with_spaces(self):
-        (self.root / "first.faa").write_text("first")
-        (self.root / "second.faa").write_text("second")
-        db = self.root / "db with spaces" / "CheckM2_database"
-        db.mkdir(parents=True)
-        (db / "first db.dmnd").write_text("database")
-        (self.root / "checkm2_test.nf").write_text(
-            """nextflow.enable.types = true
-include { CHECKM2 } from './modules/checkm2.nf'
-include { VERIFY_CHECKM2_DB } from './modules/verify_checkm2_db.nf'
-
-workflow {
-    db = VERIFY_CHECKM2_DB(channel.value('db with spaces'))
-    input = db.map { dir -> tuple([file('first.faa'), file('second.faa')], dir) }
-    CHECKM2(input)
-}
-"""
-        )
+    def install_checkm2_probe(self):
         checkm2 = self.root / "bin" / "checkm2"
         checkm2.write_text(
             """#!/usr/bin/env bash
@@ -286,6 +270,79 @@ touch "$output/quality_report.tsv"
 """
         )
         checkm2.chmod(0o755)
+
+    def test_build_predicts_once_over_both_genomes(self):
+        scripts = self.root / "bin"
+        genomes = self.root / "genomes"
+        (genomes / "nested").mkdir(parents=True)
+        (genomes / "first.fa").write_text("first")
+        (genomes / "nested/second.fna").write_text("second")
+        db = self.root / "db with spaces" / "CheckM2_database"
+        db.mkdir(parents=True)
+        (db / "model.dmnd").write_text("database")
+        kofam = self.root / "kofam"
+        kofam.mkdir()
+        (kofam / ".stub").touch()
+        self.install_checkm2_probe()
+
+        # Stand in for the scientific commands while exercising the build workflow,
+        # its real manifest builder, stage declarations, and production combine().
+        (scripts / "pyrodigal").write_text(
+            "#!/usr/bin/env python\nimport shutil, sys\n"
+            "for flag in ('-a', '-d'):\n"
+            "    shutil.copyfile(sys.argv[sys.argv.index('-i')+1], sys.argv[sys.argv.index(flag)+1])\n"
+        )
+        (scripts / "pyrodigal").chmod(0o755)
+        (scripts / "skani").write_text("#!/bin/sh\ntouch skani_output.tsv\n")
+        (scripts / "skani").chmod(0o755)
+        (scripts / "append_geneid_to_prodigal_gff.py").write_text("")
+        (scripts / "edgelist_to_clusters.py").write_text(
+            "from pathlib import Path\n"
+            "for name in ('genome_clusters.tsv', 'representatives.tsv'):\n"
+            "    (Path('build/clusters') / name).touch()\n"
+        )
+        shutil.copy(REPO / "bin/tethys-build-manifest.py", scripts)
+        (scripts / "tethys-preprocess.py").write_text(
+            "import csv, sys\nfrom pathlib import Path\n"
+            "with open(sys.argv[sys.argv.index('-i')+1]) as src:\n"
+            "    for genome, _, cds in csv.reader(src, delimiter='\\t'):\n"
+            "        assert Path(cds).parent == Path('cds') and Path(cds).read_text() == genome\n"
+            "Path('build/tethys/preprocess/genomes.tsv.gz').touch()\n"
+        )
+        (scripts / "tethys-index.py").write_text(
+            "from pathlib import Path\n"
+            "assert sorted(p.read_text() for p in Path('genomes').iterdir()) == ['first', 'second']\n"
+            "Path('build/tethys/index').mkdir()\n"
+        )
+        self.run_workflow(
+            "--mode", "build", "--genomes_dir", str(genomes), "--checkm2_db", str(db.parent),
+            "--kofam_db", str(kofam), "--outdir", "results", "-with-trace", "build.tsv",
+        )
+        with (self.root / "build.tsv").open() as handle:
+            tasks = [row["name"].split(":")[-1].split()[0] for row in csv.DictReader(handle, delimiter="\t")]
+        self.assertEqual(tasks.count("CHECKM2"), 1)
+        self.assertEqual(tasks.count("KOFAM_SCAN"), 2)
+        self.assertTrue((self.root / "results/build/checkm2/quality_report.tsv").is_file())
+
+    def test_checkm2_reads_staged_proteins_and_database_with_spaces(self):
+        (self.root / "first.faa").write_text("first")
+        (self.root / "second.faa").write_text("second")
+        db = self.root / "db with spaces" / "CheckM2_database"
+        db.mkdir(parents=True)
+        (db / "first db.dmnd").write_text("database")
+        (self.root / "checkm2_test.nf").write_text(
+            """nextflow.enable.types = true
+include { CHECKM2 } from './modules/checkm2.nf'
+include { VERIFY_CHECKM2_DB } from './modules/verify_checkm2_db.nf'
+
+workflow {
+    db = VERIFY_CHECKM2_DB(channel.value('db with spaces'), channel.value(null))
+    input = db.map { dir -> tuple([file('first.faa'), file('second.faa')], dir) }
+    CHECKM2(input, channel.value(null))
+}
+"""
+        )
+        self.install_checkm2_probe()
         self.run_workflow("--outdir", "results", script="checkm2_test.nf")
         self.assertTrue((self.root / "results/build/checkm2/quality_report.tsv").is_file())
 

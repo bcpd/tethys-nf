@@ -142,7 +142,7 @@ class HardeningTests(unittest.TestCase):
     def test_samplesheet_paths_resolve_relative_to_samplesheet(self):
         source = (REPO / "main.nf").read_text()
         self.assertIn("def resolveSamplesheetFile", source)
-        self.assertIn("${samplesheet.parent}/${text}", source)
+        self.assertIn("samplesheet.parent.resolve(text)", source)
         self.assertIn("Samplesheet ${columnName} path not found", source)
 
     def test_concat_kofam_supports_kofamscan_detail_tsv(self):

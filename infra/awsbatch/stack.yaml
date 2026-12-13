@@ -1,0 +1,411 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Tethys validation on one EC2 Spot Batch queue in us-west-2
+
+Parameters:
+  BucketName:
+    Type: String
+    Description: Globally unique name for the private validation bucket.
+  RepositoryPrefix:
+    Type: String
+    Default: tethys-validation
+    AllowedPattern: '[a-z][a-z0-9-]{1,39}'
+    Description: ECR repository prefix unique to this validation stack.
+  ValidationId:
+    Type: String
+    AllowedPattern: '[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}'
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+    Description: Default VPC with DNS resolution and hostnames enabled.
+  PublicSubnetIds:
+    Type: List<AWS::EC2::Subnet::Id>
+    Description: Default VPC subnets in at least two AZs with public IPv4 auto-assignment and an IGW route.
+  WorkerRouteTableIds:
+    Type: CommaDelimitedList
+    Description: Route tables used by all selected subnets, including the main table where applicable.
+  ExistingS3EndpointId:
+    Type: String
+    Default: ''
+    AllowedPattern: '(^$|vpce-[0-9a-f]+)'
+    Description: Existing S3 gateway endpoint covering every selected route table. Leave empty to create one.
+  RootVolumeGiB:
+    Type: Number
+    Default: 200
+    MinValue: 200
+  WorkRetentionDays:
+    Type: Number
+    Default: 30
+    MinValue: 14
+
+Rules:
+  ValidationRegion:
+    Assertions:
+      - Assert: !Equals [!Ref 'AWS::Region', us-west-2]
+        AssertDescription: Deploy the validation stack in us-west-2.
+
+Conditions:
+  CreateS3Endpoint: !Equals [!Ref ExistingS3EndpointId, '']
+
+Resources:
+  DataBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Ref BucketName
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      LifecycleConfiguration:
+        Rules:
+          - Id: ExpireValidationWork
+            Prefix: work/
+            Status: Enabled
+            ExpirationInDays: !Ref WorkRetentionDays
+          - Id: AbortIncompleteUploads
+            Status: Enabled
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 3
+      Tags:
+        - Key: Project
+          Value: tethys
+        - Key: Validation
+          Value: !Ref ValidationId
+
+  DataBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref DataBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: RequireTLS
+            Effect: Deny
+            Principal: '*'
+            Action: s3:*
+            Resource:
+              - !GetAtt DataBucket.Arn
+              - !Sub '${DataBucket.Arn}/*'
+            Condition:
+              Bool:
+                aws:SecureTransport: 'false'
+
+  BuildRepository:
+    Type: AWS::ECR::Repository
+    Properties:
+      RepositoryName: !Sub '${RepositoryPrefix}/build'
+      ImageTagMutability: IMMUTABLE
+      EncryptionConfiguration:
+        EncryptionType: AES256
+
+  TethysRepository:
+    Type: AWS::ECR::Repository
+    Properties:
+      RepositoryName: !Sub '${RepositoryPrefix}/tethys'
+      ImageTagMutability: IMMUTABLE
+      EncryptionConfiguration:
+        EncryptionType: AES256
+
+  BatchLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/batch/${AWS::StackName}/job'
+      RetentionInDays: 14
+
+  S3Endpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: CreateS3Endpoint
+    Properties:
+      VpcId: !Ref VpcId
+      VpcEndpointType: Gateway
+      ServiceName: !Sub 'com.amazonaws.${AWS::Region}.s3'
+      RouteTableIds: !Ref WorkerRouteTableIds
+
+  WorkerSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: HTTPS egress for Tethys Batch workers
+      VpcId: !Ref VpcId
+      SecurityGroupEgress:
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 0.0.0.0/0
+
+  WorkerLaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateData:
+        BlockDeviceMappings:
+          # Root device of the ECS-optimized x86_64 AL2023 AMI.
+          - DeviceName: /dev/xvda
+            Ebs:
+              VolumeType: gp3
+              VolumeSize: !Ref RootVolumeGiB
+              Encrypted: true
+              DeleteOnTermination: true
+        TagSpecifications:
+          - ResourceType: volume
+            Tags:
+              - Key: Project
+                Value: tethys
+              - Key: Validation
+                Value: !Ref ValidationId
+              - Key: TethysBatchStack
+                Value: !Ref 'AWS::StackId'
+        MetadataOptions:
+          HttpTokens: required
+          HttpPutResponseHopLimit: 1
+
+  WorkerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/service-role/AmazonEC2ContainerServiceforEC2Role'
+
+  WorkerInstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles: [!Ref WorkerRole]
+
+  SpotFleetRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: spotfleet.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/service-role/AmazonEC2SpotFleetTaggingRole'
+
+  TaskRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref 'AWS::AccountId'
+              ArnLike:
+                aws:SourceArn: !Sub 'arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:*'
+      Policies:
+        - PolicyName: TaskStaging
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: s3:GetBucketLocation
+                Resource: !GetAtt DataBucket.Arn
+              - Effect: Allow
+                Action: s3:ListBucket
+                Resource: !GetAtt DataBucket.Arn
+                Condition:
+                  StringLike:
+                    s3:prefix: [inputs, 'inputs/*', references, 'references/*', work, 'work/*', results, 'results/*']
+              - Effect: Allow
+                Action: s3:GetObject
+                Resource:
+                  - !Sub '${DataBucket.Arn}/inputs/*'
+                  - !Sub '${DataBucket.Arn}/references/*'
+              - Effect: Allow
+                Action: [s3:GetObject, s3:PutObject, s3:DeleteObject, s3:AbortMultipartUpload, s3:ListMultipartUploadParts]
+                Resource:
+                  - !Sub '${DataBucket.Arn}/work/*'
+                  - !Sub '${DataBucket.Arn}/results/*'
+
+  ComputeEnvironment:
+    Type: AWS::Batch::ComputeEnvironment
+    Properties:
+      Type: MANAGED
+      State: ENABLED
+      # With ServiceRole omitted, AWS Batch creates or reuses AWSServiceRoleForBatch.
+      ComputeResources:
+        Type: SPOT
+        AllocationStrategy: SPOT_PRICE_CAPACITY_OPTIMIZED
+        InstanceTypes: [m6i.2xlarge, m6a.2xlarge]
+        MinvCpus: 0
+        DesiredvCpus: 0
+        MaxvCpus: 8
+        Ec2Configuration:
+          - ImageType: ECS_AL2023
+        InstanceRole: !GetAtt WorkerInstanceProfile.Arn
+        SpotIamFleetRole: !GetAtt SpotFleetRole.Arn
+        Subnets: !Ref PublicSubnetIds
+        SecurityGroupIds: [!Ref WorkerSecurityGroup]
+        LaunchTemplate:
+          LaunchTemplateId: !Ref WorkerLaunchTemplate
+          Version: !GetAtt WorkerLaunchTemplate.LatestVersionNumber
+        Tags:
+          Project: tethys
+          Validation: !Ref ValidationId
+          TethysBatchStack: !Ref 'AWS::StackId'
+
+  JobQueue:
+    Type: AWS::Batch::JobQueue
+    Properties:
+      Priority: 1
+      State: ENABLED
+      ComputeEnvironmentOrder:
+        - Order: 1
+          ComputeEnvironment: !Ref ComputeEnvironment
+
+  DriverPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action: [batch:DescribeJobDefinitions, batch:DescribeJobs, batch:DescribeJobQueues, batch:ListJobs]
+            Resource: '*'
+          - Effect: Allow
+            Action: batch:SubmitJob
+            Resource:
+              - !Ref JobQueue
+              - !Sub 'arn:${AWS::Partition}:batch:${AWS::Region}:${AWS::AccountId}:job-definition/nf-*'
+              - !Sub 'arn:${AWS::Partition}:batch:${AWS::Region}:${AWS::AccountId}:job/*'
+          - Effect: Allow
+            Action: batch:RegisterJobDefinition
+            Resource: !Sub 'arn:${AWS::Partition}:batch:${AWS::Region}:${AWS::AccountId}:job-definition/nf-*'
+            Condition:
+              StringLike:
+                batch:Image:
+                  - !Sub '${BuildRepository.RepositoryUri}@sha256:*'
+                  - !Sub '${TethysRepository.RepositoryUri}@sha256:*'
+          - Effect: Allow
+            Action: batch:TagResource
+            Resource:
+              - !Sub 'arn:${AWS::Partition}:batch:${AWS::Region}:${AWS::AccountId}:job-definition/nf-*'
+              - !Sub 'arn:${AWS::Partition}:batch:${AWS::Region}:${AWS::AccountId}:job/*'
+          - Effect: Allow
+            Action: [batch:CancelJob, batch:TerminateJob]
+            Resource: !Sub 'arn:${AWS::Partition}:batch:${AWS::Region}:${AWS::AccountId}:job/*'
+          - Effect: Allow
+            Action: iam:PassRole
+            Resource: !GetAtt TaskRole.Arn
+            Condition:
+              StringEquals:
+                iam:PassedToService: ecs-tasks.amazonaws.com
+          - Effect: Allow
+            Action: s3:GetBucketLocation
+            Resource: !GetAtt DataBucket.Arn
+          - Effect: Allow
+            Action: s3:ListBucket
+            Resource: !GetAtt DataBucket.Arn
+            Condition:
+              StringLike:
+                s3:prefix: [inputs, 'inputs/*', references, 'references/*', work, 'work/*', results, 'results/*']
+          - Effect: Allow
+            Action: s3:GetObject
+            Resource:
+              - !Sub '${DataBucket.Arn}/inputs/*'
+              - !Sub '${DataBucket.Arn}/references/*'
+          - Effect: Allow
+            Action: [s3:GetObject, s3:PutObject, s3:DeleteObject, s3:AbortMultipartUpload, s3:ListMultipartUploadParts]
+            Resource:
+              - !Sub '${DataBucket.Arn}/work/*'
+              - !Sub '${DataBucket.Arn}/results/*'
+
+  ImagePushPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action: ecr:GetAuthorizationToken
+            Resource: '*'
+          - Effect: Allow
+            Action:
+              - ecr:BatchCheckLayerAvailability
+              - ecr:BatchGetImage
+              - ecr:CompleteLayerUpload
+              - ecr:DescribeImages
+              - ecr:GetDownloadUrlForLayer
+              - ecr:InitiateLayerUpload
+              - ecr:PutImage
+              - ecr:UploadLayerPart
+            Resource:
+              - !GetAtt BuildRepository.Arn
+              - !GetAtt TethysRepository.Arn
+
+  ShutdownPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action: cloudformation:DescribeStacks
+            Resource: !Ref 'AWS::StackId'
+          - Effect: Allow
+            Action: batch:UpdateJobQueue
+            Resource: !Ref JobQueue
+          # Batch authorizes these writes against a job ARN, not its queue.
+          - Effect: Allow
+            Action: [batch:CancelJob, batch:TerminateJob]
+            Resource: !Sub 'arn:${AWS::Partition}:batch:${AWS::Region}:${AWS::AccountId}:job/*'
+          - Effect: Allow
+            Action:
+              - autoscaling:DescribeAutoScalingInstances
+              - batch:DescribeComputeEnvironments
+              - batch:DescribeJobQueues
+              - batch:DescribeJobs
+              - batch:ListJobs
+              - ec2:DescribeInstances
+              - ec2:DescribeNetworkInterfaces
+              - ec2:DescribeVolumes
+              - ecs:ListContainerInstances
+            Resource: '*'
+            Condition:
+              StringEquals:
+                aws:RequestedRegion: !Ref 'AWS::Region'
+
+Outputs:
+  DataBucketName:
+    Value: !Ref DataBucket
+  BuildRepositoryUri:
+    Value: !GetAtt BuildRepository.RepositoryUri
+  TethysRepositoryUri:
+    Value: !GetAtt TethysRepository.RepositoryUri
+  JobQueueArn:
+    Value: !Ref JobQueue
+  ComputeEnvironmentArn:
+    Value: !Ref ComputeEnvironment
+  WorkerSecurityGroupId:
+    Value: !Ref WorkerSecurityGroup
+  JobRoleArn:
+    Value: !GetAtt TaskRole.Arn
+  BatchLogGroupName:
+    Value: !Ref BatchLogGroup
+  S3EndpointId:
+    Value: !If [CreateS3Endpoint, !Ref S3Endpoint, !Ref ExistingS3EndpointId]
+  DriverPolicyArn:
+    Value: !Ref DriverPolicy
+  ImagePushPolicyArn:
+    Value: !Ref ImagePushPolicy
+  ShutdownPolicyArn:
+    Value: !Ref ShutdownPolicy

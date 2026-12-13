@@ -10,6 +10,7 @@ process CHECKM2 {
 
   input:
   tuple(faa_files: List<Path>, db_dir: String)
+  dmnd: Path?
 
   stage:
   stageAs faa_files, 'faa/*'
@@ -24,9 +25,7 @@ process CHECKM2 {
   def outdir = 'build/checkm2'
   def dbDirEsc = db_dir.replace("'", "'\"'\"'")
 
-  """
-  set -euo pipefail
-  mkdir -p '${outdir}'
+  def locateDb = dmnd ? "dmnd_file='${dbDirEsc}'" : """
   db_dir='${dbDirEsc}'
 
   dmnd_file=''
@@ -41,6 +40,11 @@ process CHECKM2 {
     exit 1
   fi
 
+  """
+  """
+  set -euo pipefail
+  mkdir -p '${outdir}'
+  ${locateDb}
   checkm2 predict -i faa -o '${outdir}' --threads ${task.cpus} --genes -x faa --database_path "\$dmnd_file"
   """.stripIndent()
 }
