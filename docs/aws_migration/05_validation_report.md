@@ -254,3 +254,79 @@ The script finished successfully at 23:55:15 UTC after 3 minutes 29 seconds. Eac
 | 23:55:09 | 0 | 0 | 0 / 0 | 0 / 0 | 0 | 0 / 0 |
 
 The worker was confirmed terminated after **7.08 elapsed instance-minutes** from EC2 launch to the successful Auto Scaling termination record. Cleanup removed six canary objects and verified an empty prefix, removed the temporary canary grant, and deregistered both probe definitions. No OAuth2 throttle occurred during the sequential rerun. Private evidence is in `~/tethys-aws-scratch/stage5b/sequential-polling-2026-12-12/`. Estimated cumulative Stage 5B spend is **under $0.05 of $2.00**. This completes the authorized Stage 5B probes. Stage 5C requires separate authorization. [Cost ledger](06_cost_ledger.md#12-december-2026--sequential-polling-rerun)
+
+## Stage 5C all-mode validation
+
+**13 December 2026 · Golden equivalence failed.** The fresh AWS run completed all 17 tasks and drained to zero. Layer 2 remains open because the AWS taxonomic results differ from the local golden for all three samples. No retry, resume, invalidation, edge-case run or teardown followed. [Stage 5C costs](06_cost_ledger.md#13-december-2026--stage-5c)
+
+### Run and inputs
+
+Session `bfa76834-d18a-43e3-87be-bbea12b88312` ran from 18:39:19 to 19:10:46 UTC (31m 27s, exit 0) on clean checkout `389a5fd`. The persistent external directory was `~/tethys-aws-scratch/stage5c/launch`. Neither launch nor checkout contained `conf/local.config`. Nextflow 26.04.4 loaded nf-amazon 3.9.2 and the single `awsbatch` profile in `us-west-2`. The external config selected the stack log group and added filesystem sampling. The private command used the following arguments, shown with placeholders for the absolute checkout and S3 locations.
+
+```bash
+AWS_PROFILE=tethys-batch NXF_VER=26.04.4 caffeinate -i nextflow run "$CHECKOUT" -profile awsbatch \
+  -c "$STAGE5C/batch-ops.config" --mode all --skip_checkm2 true \
+  --genomes_dir "$INPUT/genomes" --samplesheet "$INPUT/samplesheet.csv" \
+  --kofam_db "$KOFAM_RELEASE" --pathway_db "$PATHWAY_OBJECT" \
+  --outdir "$OUT" -work-dir "$WORK" -with-trace "$LAUNCH/all.trace.tsv"
+```
+
+All 12 private, encrypted objects (1,835,922,102 bytes) matched the frozen SHA-256 values and local byte counts before submission. For hash-only lock entries the size came from the hash-verified file. The upload preserved the top-level and nested assemblies, six mates and unchanged sheet-relative CSV under `inputs/prjna747117/`. The undated KOfam prefix used the locked archive ETag as release ID. It held only the archive and plaintext list. The external pathway file used `KEGG_v2024.8.22`.
+
+The verifier logged both checksum successes and extracted the archive. The two scans staged the same release and distinct protein files. Both clustering and indexing staged the two frozen assemblies. Both published CDS files matched the corresponding producer outputs. The six profile wrappers staged the correct mate objects and the same index, whose work prefix contained 28 objects. Merge staged all six sample directories, including `mock A`. The downloaded inventory matched all 110 golden file paths, including six NetCDF artifacts. S3 also held 18 directory markers.
+
+### Trace and worker measurements
+
+Batch reported one successful attempt per job across two pinned definitions. The job descriptions matched the expected image, task role, log group, CPU, memory and timeout, with no host mounts. The retry limit was two total attempts with retry for `Host EC2*` and exit otherwise. The longest creation-to-start interval was 325.401 seconds, below the 20-minute inspection and 30-minute drain thresholds. The table uses trace `realtime` and `peak_rss`. Scratch is the largest working-directory sample per job, taken every 20 seconds and at task completion.
+
+| Task | Batch job ID | Runtime | Peak RSS | Scratch KiB |
+| --- | --- | ---: | ---: | ---: |
+| VERIFY_KOFAM_DB (kofam_db) | `3a45e6aa-6bee-4b56-ad6e-3d4a9d492705` | 1m 26s | 18.7 MB | 9,109,548 |
+| CLUSTER_SKANI (skani) | `e4b2c9bd-adb3-430b-aaef-63dc071da783` | 191ms | 3 MB | 6,288 |
+| PRODIGAL_PYRO (GCF_020181455.1) | `802e6c9f-daf1-48cf-ba8b-842c11400440` | 6.2s | 144.8 MB | 10,052 |
+| PRODIGAL_PYRO (GCF_020353915.1) | `39ee8dd4-09a8-48ec-aefe-358b78fd652d` | 9.2s | 106.1 MB | 6,512 |
+| KOFAM_SCAN (GCF_020181455.1) | `65616cbc-1ca7-433f-9612-fae37935f37c` | 16m 56s | 229 MB | 9,241,512 |
+| KOFAM_SCAN (GCF_020353915.1) | `1fe6befa-f7cc-44cc-90af-fe913749e40e` | 13m 18s | 153.1 MB | 9,233,024 |
+| BUILD_MANIFEST (manifest) | `c3db20b1-76e9-47e6-8078-30e0f53ada8c` | 119ms | 3.1 MB | 6,348 |
+| CONCAT_KOFAM (concat_kofam) | `22e36f19-2491-41ee-9600-5059ff92f77f` | 146ms | 11.9 MB | 17,628 |
+| TETHYS_PREPROCESS (preprocess) | `a021bc06-cd3c-4b91-8f2f-6c73733d5700` | 2.9s | 103.9 MB | 7,244 |
+| TETHYS_INDEX (index) | `cf303ce0-1371-41bd-ac8a-35e40dbeb80d` | 9.9s | 319.8 MB | 19,464 |
+| PROFILE_TAX (mock A) | `c02eb703-9a62-4d73-894f-0601eac1d229` | 1.7s | 213.2 MB | 99,544 |
+| PROFILE_FUNC (mock A) | `f6d0211b-765c-444d-8104-d051f8f766ae` | 14.8s | 1.3 GB | 114,936 |
+| PROFILE_TAX (mock-B) | `b89589ff-e3a1-4215-b5b3-f54d83c855a1` | 1.8s | 213.3 MB | 98,860 |
+| PROFILE_FUNC (mock-B) | `9a65a214-e020-4cd0-abc8-07831501440c` | 13.8s | 1.3 GB | 113,364 |
+| PROFILE_TAX (mock.C) | `2db60cb1-6893-4807-a881-ebbe957fd88c` | 1.8s | 213.3 MB | 99,320 |
+| PROFILE_FUNC (mock.C) | `f7d38d91-90b8-4399-9ef9-562afd2083e6` | 14.9s | 1.3 GB | 114,584 |
+| MERGE_ARTIFACTS | `0d742c4d-2250-4f8a-acf1-8434b755ebec` | 2.4s | 243.8 MB | 27,228 |
+
+The two workers registered 8,192 CPU units each and 31,358 MiB (m6a) or 31,528 MiB (m6i). On the first worker ECS reported 7,168 units and 30,334 MiB remaining with verification assigned. Both roots were encrypted 200 GiB gp3 with deletion on termination. The fixture fits the disk budget even allowing 16 GiB for the system, images and logs, 26 GiB each for two concurrent scans (2 GiB archive, 8 GiB extracted and 16 GiB temporary space per scan), and 8 GiB for each of six other CPU slots. With 25% reserved, this requires 155 GiB rounded up. This allowance applies only to the frozen fixture.
+
+Across 2,156 CloudWatch filesystem readings of the task directory and `/tmp` at startup, every two seconds and at completion, the lowest available space was **185,863,972 of 209,637,356 KiB (88.66% free)** during KOfam scanning. Peak sampled filesystem use was 22.67 GiB. Peak sampled task scratch was 8.81 GiB. No sample crossed the 25% floor. The sampling interval limits detection of shorter peaks.
+
+### Drain and retained state
+
+The shutdown script began at 19:10:46 UTC and returned 0 at 19:13:20. At 19:10:49 desired capacity was already zero but one EC2 worker, root volume and interface remained. The next two polls passed with the queue disabled and a 60-second wait between rounds.
+
+| Poll start (UTC) | Active jobs | Desired vCPUs | ECS active / draining | EC2 workers | Volumes | Interfaces / public IPv4s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 19:12:00 | 0 | 0 | 0 / 0 | 0 | 0 | 0 / 0 |
+| 19:13:10 | 0 | 0 | 0 / 0 | 0 | 0 | 0 / 0 |
+
+Both observed instances left Auto Scaling, and direct checks found neither root volume nor worker interface. The queue remains disabled. The original work prefix (281 objects, including 17 exit records), inputs, references, published results and local session cache remain intact. The stack's existing work expiration is 30 days. Private evidence under `~/tethys-aws-scratch/stage5c/` includes `launch/all.trace.tsv`, `launch/.nextflow/`, `aws-results/` and `evidence/` with the command, effective config, object manifests, job records, logs, locator maps, audit and shutdown polls.
+
+### Golden comparison
+
+The repository virtual environment ran both requested `GatedAcceptanceTests` against the recorded trace and `stage5a/runs/golden-retry/all` versus `stage5c/aws-results`. Neither test skipped. Locator maps bound the frozen input and staged assembly paths to their assembly IDs and checksums, and each run's CDS paths to its own producer hashes. The test used the locked pathway SHA-256 and unchanged §6 tolerances.
+
+- **PASS** `test_recorded_trace_matches_expected_logical_counts` counted 10 build tasks, three taxonomic and three functional profiles with the exact sample labels, one merge and zero CheckM2 tasks.
+- **FAIL** `test_golden_vs_candidate_directory_equivalence` reported 59 mismatches across 17 files. There were 45 diagnostics in the three Sylph tables, 12 in taxonomic and sequence abundance Parquets and two in taxonomic NetCDFs. These are reported diagnostics, not a count of all differing cells. No build or functional output mismatch was reported.
+
+The table shows local → AWS containment counts for both assemblies and taxonomic abundance for the first. All six containment numerators changed. For `mock A`, the first genome's abundance differed by 0.1139 against an allowed 0.004468.
+
+| Sample | GCF_020181455.1 containment | GCF_020353915.1 containment | GCF_020181455.1 abundance |
+| --- | --- | --- | --- |
+| `mock A` | 12079/15435 → 12067/15435 | 8864/10625 → 8853/10625 | 44.5787 → 44.4648 |
+| `mock-B` | 11538/15435 → 11517/15435 | 8579/10625 → 8567/10625 | 44.2077 → 44.0932 |
+| `mock.C` | 12022/15435 → 11999/15435 | 8888/10625 → 8878/10625 | 45.5584 → 45.5028 |
+
+The file and key diagnostics are in `evidence/gates.log`. The underlying cause remains unresolved. No scientific flags, inputs or acceptance bounds changed. Stage 5E awaits owner authorization.

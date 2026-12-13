@@ -64,3 +64,28 @@ One `m6a.2xlarge` in `us-west-2b` served the entire rerun. EC2 recorded launch a
 | S3, CloudWatch and incremental ECR storage | Six canary objects, 264 bytes total, and about 8.3 kB of retrieved logs. Both ECR images remain stored | < $0.001 |
 
 Estimated rerun spend was **under $0.03**, with **under $0.05 cumulative Stage 5B spend of the $2.00 ceiling**. These figures are before credits and have not been reconciled to a billing statement. [S3 pricing](https://aws.amazon.com/s3/pricing/) · [CloudWatch pricing](https://aws.amazon.com/cloudwatch/pricing/) · [ECR pricing](https://aws.amazon.com/ecr/pricing/)
+
+## 13 December 2026 · Stage 5C
+
+**Estimated spend through validation is under $0.13 of the $5.00 ceiling**, before credits and excluding tax. Including a further 30 days of retained storage gives a planning estimate under **$0.27**. These are usage estimates pending billing reconciliation. The [validation report](05_validation_report.md#stage-5c-all-mode-validation) lists all 17 Batch IDs, resource measurements and the failed golden comparison for session `bfa76834-d18a-43e3-87be-bbea12b88312`.
+
+Before queue enablement the regional Linux Spot snapshot ranged from $0.1164 to $0.1708 per instance-hour. The operator budget allowed two workers, a two-hour driver cutoff and 30 minutes for shutdown. At a $0.45/hour compute guard plus gp3 and IPv4, five worker-hours and $1 for other charges gave a **$3.39** allowance. No RUNNABLE inspection or budget stop was triggered. [Spot pricing](https://aws.amazon.com/ec2/spot/pricing/)
+
+| Worker and zone | EC2 launch UTC | Auto Scaling termination UTC | Instance-minutes | Estimated Spot cost |
+| --- | --- | --- | ---: | ---: |
+| m6a.2xlarge, us-west-2a | 18:41:31 | 19:05:07 | 23.60 | $0.0620 |
+| m6i.2xlarge, us-west-2d | 19:06:47 | 19:11:23 | 4.60 | $0.0089 |
+| **Total** | | | **28.20** | **$0.0709** |
+
+The m6a rate was $0.1570/hour until 19:00 UTC and $0.1595/hour thereafter. The m6i rate was $0.1164/hour. The two workers ran sequentially. The first zero poll at 19:12:00 gives a conservative combined 35.70 minutes for roots and addresses if both are counted from their respective launch times to that poll. The second poll at 19:13:10 confirmed zero. The queue remains disabled.
+
+| Other charges | Basis | Estimate or allowance |
+| --- | --- | ---: |
+| [gp3](https://aws.amazon.com/ebs/pricing/) | 200 GiB per root, 3,000 IOPS, 125 MiB/s, $0.08/GiB-month over 720 hours | $0.0133 |
+| [Public IPv4](https://aws.amazon.com/vpc/pricing/) | $0.005 per address-hour | $0.0030 |
+| [S3](https://aws.amazon.com/s3/pricing/) transfer | 56,917,477 result bytes plus small task controls and CDS checks, allowing for paid outbound transfer | $0.0070 |
+| Requests, [CloudWatch](https://aws.amazon.com/cloudwatch/pricing/) and storage to date | Request allowance, 145,953 log message bytes, private S3 data and incremental [ECR](https://aws.amazon.com/ecr/pricing/) storage since Stage 5B | $0.0300 |
+
+Retained S3 data totals 1,950,365,667 bytes across the 12 source objects, work and results. Using decimal GB for a conservative projection, allow $0.045/month at $0.023/GB-month and $0.088/month for the two retained ECR images. Work has a 30-day lifecycle. Other retained data continues to accrue storage charges. No teardown was performed.
+
+Including the previous cumulative estimate under $0.05, validation spend through this checkpoint is estimated under **$0.18 of $50**, leaving over **$49.82** before future retention. The 30-day projection is separate from spend through the checkpoint.
