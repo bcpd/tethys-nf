@@ -167,6 +167,10 @@ The local Batch v1 oracle uses the two independently completed skip-enabled runs
 
 Check NaN and signed infinity masks before comparing finite values. For constant vectors require matching tie structure and apply the cell and read-mass limits. Each sample must pass independently. Sylph and the remaining continuous fields use `1e-5 + 1e-4 * abs(golden)`. Discrete counts, binary matrices, keys and multiplicities match exactly. [Measurements and validation](05_validation_report.md)
 
+**Sylph 0.7.0 and execution architecture.** Record whether the amd64 image ran under Apple Silicon emulation or on native x86_64. For repeatability, compare runs in the same execution environment. Treat `True_cov` as a real estimate with the standard continuous bound and require matching `NA` positions. Both integers in `Containment_ind` must match exactly. The two native AWS runs produced identical decompressed tables for all three samples.
+
+For the frozen fixture, the native containment fractions were 0.078–0.149 percentage points lower than under emulation, measured as `100 × (emulated hits − native hits) / sketch size`. The emulated control reproduced the Mac counts using the AWS-built sketch and Batch image. Record this [cross-architecture comparison](05_validation_report.md#stage-5e-resume-and-native-repeatability) separately. The observed range describes this fixture only. It grants no additional tolerance for counts, abundance or downstream artifacts.
+
 | Output | Required comparison |
 |---|---|
 | `build/clusters/{genome_clusters,representatives}.tsv` | Exact headers, cluster IDs, members, representatives and multiplicity after row sort. For the path field use a one-to-one map of known input locators to the exact assembly ID and hash. Preserve blank vs populated fields. Do not renumber clusters. |

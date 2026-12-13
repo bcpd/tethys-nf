@@ -180,6 +180,7 @@ SYLPH_CONTINUOUS_COLUMNS = frozenset(
         "Taxonomic_abundance",
         "Sequence_abundance",
         "Adjusted_ANI",
+        "True_cov",
         "Eff_cov",
         "Eff_lambda",
         "Median_cov",
@@ -2375,6 +2376,34 @@ class Layer2ComparatorTests(unittest.TestCase):
         self.assertIsNone(compare_discrete_value(5.0, 5, "exact_float_int"))
         self.assertIsNotNone(compare_discrete_value(5.0, 5.000001, "no_rounding"))
         self.assertIsNotNone(compare_discrete_value(2**53, 2**53 + 1, "distinct_int64_counts"))
+
+    def test_sylph_true_cov_is_continuous_but_containment_is_exact(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            golden = Path(tmpdir) / "golden.tsv.gz"
+            candidate = Path(tmpdir) / "candidate.tsv.gz"
+            locators = {"genome.fna": "g1"}
+
+            def write_profile(path, coverage, containment):
+                with gzip.open(path, "wt") as fh:
+                    fh.write("Sample_file\tGenome_file\tTrue_cov\tContainment_ind\n")
+                    fh.write(f"reads\tgenome.fna\t{coverage}\t{containment}\n")
+
+            write_profile(golden, "2.187", "12067/15435")
+            for coverage, containment, mismatch in (
+                ("2.1871", "12067/15435", None),
+                ("2.188", "12067/15435", "True_cov"),
+                ("NA", "12067/15435", "True_cov"),
+                ("2.187", "12068/15435", "Containment_ind"),
+            ):
+                with self.subTest(coverage=coverage, containment=containment):
+                    write_profile(candidate, coverage, containment)
+                    report = ComparisonReport()
+                    compare_sylph_profile_tsv_gz(golden, candidate, locators, locators, report, "sylph")
+                    if mismatch is None:
+                        self.assertTrue(report.ok, report.mismatches)
+                    else:
+                        self.assertEqual(len(report.mismatches), 1)
+                        self.assertIn(mismatch, report.mismatches[0])
 
     def test_md5_producer_relative_and_directory_relative_keys(self):
         with tempfile.TemporaryDirectory() as tmp:

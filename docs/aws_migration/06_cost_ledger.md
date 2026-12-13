@@ -89,3 +89,26 @@ The m6a rate was $0.1570/hour until 19:00 UTC and $0.1595/hour thereafter. The m
 Retained S3 data totals 1,950,365,667 bytes across the 12 source objects, work and results. Using decimal GB for a conservative projection, allow $0.045/month at $0.023/GB-month and $0.088/month for the two retained ECR images. Work has a 30-day lifecycle. Other retained data continues to accrue storage charges. No teardown was performed.
 
 Including the previous cumulative estimate under $0.05, validation spend through this checkpoint is estimated under **$0.18 of $50**, leaving over **$49.82** before future retention. The 30-day projection is separate from spend through the checkpoint.
+
+## 13 December 2026 · Stage 5E
+
+**Estimated Stage 5E spend under $0.09. Cumulative validation estimate under $0.27 of $5.00**, including the prior $0.18 allowance. Estimated headroom exceeds $4.73. These are usage estimates in USD before credits and tax, pending billing reconciliation. [Validation results](05_validation_report.md#stage-5e-resume-and-native-repeatability)
+
+The two regional Linux Spot snapshots ranged from $0.1164 to $0.1708 per hour. The preflight guard covered two workers for two hours plus a 30-minute drain at $0.45 per worker-hour, 200 GiB gp3 and one public IPv4 each. Including $1 for other charges and $0.18 prior spend gave a $3.57 ceiling for the planned run. No stall or cost stop fired.
+
+| Worker and zone | EC2 launch UTC | Auto Scaling termination UTC | Seconds | Spot USD/hour | Estimated USD |
+| --- | --- | --- | ---: | ---: | ---: |
+| m6a.2xlarge, us-west-2b | 20:33:18 | 20:39:50 | 392 | 0.1703 | 0.01854 |
+| m6a.2xlarge, us-west-2d | 20:41:22 | 20:48:23 | 421 | 0.1708 | 0.01997 |
+| **Total** | | | **813** | | **0.03852** |
+
+The workers served 16 jobs over 13.55 instance-minutes. For storage and addresses, counting both workers from launch through the first qualifying zero poll at 20:49:01 UTC gives a conservative 1,402 seconds combined.
+
+| Other usage | Basis | Estimate or allowance |
+| --- | --- | ---: |
+| [gp3](https://aws.amazon.com/ebs/pricing/) | 200 GiB per root at $0.08/GiB-month over 720 hours | $0.00866 |
+| [Public IPv4](https://aws.amazon.com/vpc/pricing/) | $0.005 per address-hour | $0.00195 |
+| [S3 transfer](https://aws.amazon.com/s3/pricing/) | 21,169,105 downloaded result bytes plus control files | $0.004 |
+| Requests, logs and incremental storage | S3 operations, 99,098 retrieved log message bytes, [CloudWatch](https://aws.amazon.com/cloudwatch/pricing/) and retained data during validation | $0.030 |
+
+**Parked monthly allowance is approximately $0.13.** Three [S3](https://aws.amazon.com/s3/pricing/) reference objects total 1,573,022,074 bytes at $0.023/decimal GB-month, about $0.0362. Two private [ECR](https://aws.amazon.com/ecr/pricing/) images total 873,802,082 bytes at $0.10/decimal GB-month, about $0.0874. Budget $0.13 for the combined $0.1236 monthly storage estimate, separate from spend to date. The retained stack has a disabled queue, zero desired vCPUs and no worker resources.

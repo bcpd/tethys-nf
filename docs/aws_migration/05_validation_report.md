@@ -2,7 +2,7 @@
 
 10–11 December 2026, America/Vancouver. The local preflight and frozen golden comparison in [the Batch specification](02_aws_batch_spec.md) used Docker Desktop and incurred no AWS calls or charges. The separate Stage 5B deployment is recorded [below](#stage-5b-deployment-checkpoint).
 
-**Stage 5A PASS. Layer 2 local equivalence PASS.** The saved candidate and all nine baseline comparisons passed under the owner-approved §6 hybrid Salmon limits. Verification reused the archived outputs. **Stage 5B paused for account plan review.** The [two transport jobs](#stage-5b-transport-attempt) were cancelled before execution. Stages 5C–5E remain unauthorized.
+**Stage 5A and local equivalence passed.** The saved candidate and all nine baseline comparisons passed under the owner-approved §6 hybrid Salmon limits. The [Stage 5B rerun](#stage-5b-sequential-polling-rerun) passed after the initial account plan restrictions. [Stage 5C](#stage-5c-all-mode-validation) exposed a taxonomic discrepancy investigated in [Stage 5E](#stage-5e-resume-and-native-repeatability).
 
 ## Revisions and runtime
 
@@ -329,4 +329,72 @@ The table shows local → AWS containment counts for both assemblies and taxonom
 | `mock-B` | 11538/15435 → 11517/15435 | 8579/10625 → 8567/10625 | 44.2077 → 44.0932 |
 | `mock.C` | 12022/15435 → 11999/15435 | 8888/10625 → 8878/10625 | 45.5584 → 45.5028 |
 
-The file and key diagnostics are in `evidence/gates.log`. The underlying cause remains unresolved. No scientific flags, inputs or acceptance bounds changed. Stage 5E awaits owner authorization.
+The file and key diagnostics are in `evidence/gates.log`. At the Stage 5C checkpoint the cause remained unresolved. No scientific flags, inputs or acceptance bounds changed.
+
+## Stage 5E resume and native repeatability
+
+**PASS for the requested cache, native Sylph, S3, merge and shutdown checks.** The strict cross-architecture comparison and an additional pairwise Salmon check have exceptions detailed below. These results do not establish unrestricted cross-platform equivalence. [Cost and retention](06_cost_ledger.md#13-december-2026--stage-5e)
+
+### Unchanged resume and S3 paths
+
+On 13 December 2026 the driver used checkout `bbf7981` in `us-west-2`. Only documentation had changed since the Stage 5C run. The original command, launch directory, configuration, work keys and image digests were reused with `-resume bfa76834-d18a-43e3-87be-bbea12b88312`. The original trace was preserved. All 17 tasks were `CACHED` with their original hashes. The logical trace test passed with `TETHYS_TRACE_CACHED=true`. Batch history showed zero new jobs and the queue stayed disabled.
+
+Adding a trailing slash to `--genomes_dir` again yielded the same 17 cached tasks, including both top-level and nested genomes. An absent `inde/` beside the published `index/` failed with exit 1 and `Missing S3 index directory`. Neither check submitted a job. All 110 published Stage 5C files matched the local comparison archive.
+
+### Sylph 0.7.0 controls
+
+The native repeat used the Stage 5C published index and six original mate objects. The three decompressed Sylph tables were byte-identical across AWS runs. A separate control ran the pinned Batch amd64 image under Docker Desktop emulation on Apple Silicon, with networking disabled and read-only mounts of the same reads and AWS-built `genomes.syldb`. The control used the workflow's eight threads and unchanged sketch and profile options. It reproduced every `golden-retry` field except the assembly locator carried by the AWS sketch.
+
+| Sample | Assembly | Mac golden and emulated control | Native AWS 5C and 5E | Native decrease, percentage points |
+| --- | --- | ---: | ---: | ---: |
+| `mock A` | GCF_020181455.1 | 12079/15435 | 12067/15435 | 0.07775 |
+| `mock A` | GCF_020353915.1 | 8864/10625 | 8853/10625 | 0.10353 |
+| `mock-B` | GCF_020181455.1 | 11538/15435 | 11517/15435 | 0.13605 |
+| `mock-B` | GCF_020353915.1 | 8579/10625 | 8567/10625 | 0.11294 |
+| `mock.C` | GCF_020181455.1 | 12022/15435 | 11999/15435 | 0.14901 |
+| `mock.C` | GCF_020353915.1 | 8888/10625 | 8878/10625 | 0.09412 |
+
+The difference follows the emulated versus native execution environment with the reads, genome sketch, image and options held fixed. This experiment does not identify the underlying processor or emulator mechanism. The last column divides the difference in hits by sketch size and multiplies by 100. Relative to Mac hits, the decreases were 0.099–0.191%.
+
+The comparator now treats `True_cov` as continuous and checks `NA` positions exactly. The strict Mac-to-AWS comparison still fails with 45 Sylph, 12 Parquet and two NetCDF diagnostics, all taxonomic. All six coverage differences exceed the numeric bound. There were no build or functional diagnostics. The [§6 rules](02_aws_batch_spec.md#6-layer-2-acceptance--functional-equivalence) retain exact containment counts and the existing continuous limits. No analytical setting changed.
+
+### Scope of the numerical checks
+
+| Comparison | Result |
+| --- | --- |
+| Native AWS 5C vs 5E, taxonomy | Exact across three decompressed Sylph tables, 12 labeled Parquets and two labeled NetCDFs. |
+| Each AWS run vs the designated `golden-retry`, functional outputs | Both passed all 45 Parquets and four NetCDFs under the existing Salmon cell, read mass and rank criteria. |
+| Additional AWS 5C vs 5E comparison of all 66 profile and artifact files | One functional cell exceeded the bound when using 5C as the reference. No other mismatch was reported. |
+
+The exception was `mock A`, genome `GCF_020181455.1`, gene `NZ_CP084014.1_76` in `gene_abundances.genomes.number_of_reads.parquet`. Against 5C (0.422 reads), 5E (0.435) differed by 0.013 reads, exceeding 0.012844. Against the calibration reference (0.423), the deviations were 0.001 and 0.012 reads, both within 0.012846. The respective sample totals were 21,887.986, 21,887.983 and 21,887.989 reads. The extra pairwise comparison failed even though each run passed the prescribed primary-reference check. The Salmon bounds are unchanged.
+
+### Standalone modes and invalidation
+
+All runs used `--skip_checkm2 true`. Standalone profile used an explicit S3 URI for each mate, a trailing slash on the published `--index_dir`, and fresh prefixes `results/stage5e-profile/` and `work/stage5e-profile/`. The following tests resumed that profile session. Both standalone merges used the same published directories and explicit index.
+
+| Case | Cached | Fresh Batch jobs | Observed result |
+| --- | ---: | ---: | --- |
+| Three-sample profile | 0 | 7 | Three taxonomic and three functional tasks, one merge. Seven-task trace gate passed. |
+| Reduce to `mock A` | 2 | 1 | Both profile hashes reused. Only merge ran. All six NetCDFs contained just `mock A` despite all six old sample directories remaining. |
+| Standalone merge | 0 | 1 | All three published samples returned in every file. |
+| Repeat standalone merge | 0 | 1 | `cache (params.mode != 'merge')` forced another fresh merge. Both merges reproduced all six original datasets. |
+| Isolated index copy, `mock A` | 0 | 3 | Two profiles and merge created a separate baseline. |
+| Unchanged copy | 3 | 0 | Same hashes for both profiles and merge. |
+| Same key, changed nested file | 0 | 3 | Fresh profiles and merge. All six files contained just `mock A`. |
+
+The selective merge preserved the values on all shared coordinates. The two feature files dropped 38 features with no signal for `mock A`, leaving 1,466. On the isolated copy, one appended newline changed `logs/sylph_genomes_sketcher.o` from one byte to two. Both Nextflow hash dumps showed the same 28 revision entries with only that entry changed. The tax hash changed from `07/57311f` to `bc/c6f630`, function from `a5/0983aa` to `bb/5b3be0` and merge from `cd/d38577` to `46/95a979`. The published Stage 5C index remained intact throughout these tests.
+
+### Drain, tests and retention
+
+All 16 Batch jobs succeeded in one attempt each with exit 0. Two native x86_64 m6a.2xlarge workers served the queue. Job records matched the pinned image, role, resources, timeout and retry rules. Staging wrappers matched the expected mate pairs and index. The longest creation-to-start interval was 268.931 seconds, below both stop thresholds. Across 266 filesystem samples the minimum free fraction was 97.08% and the largest recorded task scratch was 114,936 KiB.
+
+Shutdown began at 20:46:39 UTC. At 20:47:51 desired capacity was zero but one EC2 worker remained. The next two rounds passed with a 60-second wait between checks. Direct checks also found neither observed worker in Auto Scaling and no remaining root volumes or interfaces.
+
+| Poll start UTC | Queue | Active jobs | Desired vCPUs | ECS active / draining | EC2 | Volumes | Interfaces / public IPv4s |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 20:49:01 | DISABLED | 0 | 0 | 0 / 0 | 0 | 0 | 0 / 0 |
+| 20:50:11 | DISABLED | 0 | 0 | 0 / 0 | 0 | 0 | 0 / 0 |
+
+After drain, `.venv/bin/python -m unittest discover -s tests -v` passed **54 tests, zero skips** in 148.497 seconds. The four gates used the frozen fixture, the original local `golden-retry` and local candidate, the 17-task AWS cached trace and `TETHYS_AWS_LIVE_ACCEPTANCE=1`. The live `test_live_aws_batch_scale_to_zero_evidence` passed. The separate full AWS profile comparison returned the single Salmon failure above.
+
+Cleanup removed 717 work objects, 260 result objects including the isolated copy, and 11 fixture objects under `inputs/prjna747117/` (438,098,902 bytes total). All three prefixes were empty afterward. Both KOfam objects and the pathway database matched their locked SHA-256 values. The original stack, disabled queue, zero-capacity compute environment and two pinned private images remain. Private commands, traces, job descriptions, comparisons and shutdown evidence are under `~/tethys-aws-scratch/stage5e/`. The local archives remain available for review. Deleting S3 work ended the ability to resume these sessions from their cloud outputs.
