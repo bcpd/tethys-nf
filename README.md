@@ -47,7 +47,7 @@ You either build an index once from a genome directory (`--mode build` or `--mod
 3. **Zero-KO genomes:** Assemblies with no KOfam hits are excluded from the index and listed in `build/tethys/preprocess/genomes_excluded.list`.
 4. **Short-read prep:** For host-associated metagenomes (e.g., stool), quality-trim and remove host reads before profiling.
 
-> **Planned for v1.1:** Automated Sylph-against-GTDB cohort pre-filtering, direct ingestion of pre-annotated genome collections (such as EBI MGnify biome catalogues, bypassing Pyrodigal and KOfamScan), and replacing CheckM2 with CheckM 1.4+.
+> **Planned for v1.1:** Automated Sylph-against-GTDB cohort pre-filtering, direct ingestion of pre-annotated genome collections (such as EBI MGnify biome catalogues, bypassing Pyrodigal and KOfamScan), an `eggNOG-mapper` annotation backend, and replacing CheckM2 with CheckM 1.4+.
 
 ---
 
