@@ -13,44 +13,6 @@ Most off-the-shelf metagenomic profilers either rely on a fixed global reference
 
 ---
 
-## Workflow Modes & Pipeline Stages
-
-**Stages:** Skani clustering → Pyrodigal gene calling → KOfamScan (or PyKOfamSearch) KO annotation → optional CheckM2 QC → Tethys index (Salmon + Sylph) → Sylph taxonomic + Salmon functional profiling → merged Parquet & NetCDF outputs.
-
-| Mode (`--mode`) | What it does |
-| --- | --- |
-| `all` *(default)* | Build a Tethys index from `--genomes_dir`, profile `--samplesheet`, and merge outputs |
-| `build` | Build a reusable Tethys index (`${outdir}/build/tethys/index`) from `--genomes_dir` |
-| `profile` | Profile `--samplesheet` against an existing `--index_dir` (skips clustering/annotation) and merge outputs |
-| `merge` | Rebuild merged NetCDF files under `${outdir}/artifacts/` from existing sample profile tables |
-
----
-
-## Choosing and Preparing Genomes
-
-`tethys-nf` is **strictly reference-based** and does **not** ship a default global genome database. Reads are not assembled or translated de novo: `PROFILE_TAX` (Sylph) detects only genomes present in your index (`--estimate-unknown` accounts for unmapped reads in `Sequence_abundance`), and `PROFILE_FUNC` (Salmon) quantifies only KO-annotated CDSs extracted from `--genomes_dir`. Any organism or gene absent from the index goes unmapped.
-
-You either build an index once from a genome directory (`--mode build` or `--mode all`), or profile reads against an index that was already built (`--mode profile --index_dir`).
-
-### How genome choice interacts with pangenome profiling
-- **One representative per species (e.g., a subset of GTDB species representatives):** Each genome forms its own single-member cluster (`PSLC-#####`). You get species-level taxonomic and core functional profiling, without intraspecific accessory genes.
-- **Multiple strains per species (pangenome profiling):** Include multiple conspecific isolates or MAGs (e.g., 95%–99% ANI), or combine a public backbone (such as GTDB or UHGG representatives) with your own study MAGs. Skani automatically groups conspecific genomes into shared `PSLC-#####` clusters while retaining every member's annotated CDSs in the Salmon index—so strain-level accessory genes are quantified per genome and summed into species-level totals in the `genome_clusters` tables.
-- **Large, redundant MAG collections:** Because every genome in `--genomes_dir` goes through Pyrodigal, KOfamScan, and Salmon indexing, **dereplicate near-identical MAGs (e.g., ≥99% ANI with `dRep` or `skani`) first** if you have thousands of redundant bins. That keeps annotation time and index size practical while preserving strain-level pangenome diversity.
-- **Starting from a generalist database like GTDB (two-stage workflow):** Do **not** pass all of GTDB (~143k–200k species representatives) directly to `--mode build`, as annotating every genome with KOfamScan is impractical. Instead:
-  1. Screen your cohort's reads against Sylph's prebuilt full-GTDB `.syldb` sketch (seconds per sample) to identify which species are actually present across your dataset (typically 50–1,500 species).
-  2. Retrieve only those detected GTDB genomes (optionally adding conspecific strains for pangenome coverage and/or your own study MAGs), and pass that cohort-specific folder to `tethys-nf --mode build` (or `--mode all`).
-  *(Alternatively, start from a compact biome-specific catalogue such as UHGG/MGnify gut genomes, NCBI RefSeq assemblies as in [TUTORIAL.md](TUTORIAL.md), or a prebuilt index shared by a collaborator.)*
-
-### Input formatting rules (`--genomes_dir`)
-1. **Uncompressed FASTA only:** Place assemblies anywhere inside `--genomes_dir` (subdirectories are discovered recursively) as uncompressed `.fna`, `.fa`, or `.fasta` files (decompress `.gz` files first).
-2. **Unique filenames:** Every genome must have a unique filename across the entire `--genomes_dir` tree; the filename stem becomes `id_genome`.
-3. **Zero-KO genomes:** Assemblies with no KOfam hits are excluded from the index and listed in `build/tethys/preprocess/genomes_excluded.list`.
-4. **Short-read prep:** For host-associated metagenomes (e.g., stool), quality-trim and remove host reads before profiling.
-
-> **Planned for v1.1:** Automated Sylph-against-GTDB cohort pre-filtering, direct ingestion of pre-annotated genome collections (such as EBI MGnify biome catalogues, bypassing Pyrodigal and KOfamScan), an `eggNOG-mapper` annotation backend, and replacing CheckM2 with CheckM 1.4+.
-
----
-
 ## Requirements & Installation
 
 - **OS:** Linux or macOS (local runs via Micromamba/Conda or Docker; cloud runs on AWS Batch `linux/amd64`).
@@ -112,6 +74,44 @@ docker build -f docker/Dockerfile.tethys -t tethys-nf-tethys:latest .
 ```
 
 > **Note on CheckM2:** `envs/checkm2.yml` currently pins `checkm2==1.0.1` (`scikit-learn==0.23.2`), which fails to build from source under modern Python 3.9/setuptools. Use `--skip_checkm2 true` unless you already have a working CheckM2 environment or prebuilt `tethys-nf-checkm2:latest` image.
+
+---
+
+## Workflow Modes & Pipeline Stages
+
+**Stages:** Skani clustering → Pyrodigal gene calling → KOfamScan (or PyKOfamSearch) KO annotation → optional CheckM2 QC → Tethys index (Salmon + Sylph) → Sylph taxonomic + Salmon functional profiling → merged Parquet & NetCDF outputs.
+
+| Mode (`--mode`) | What it does |
+| --- | --- |
+| `all` *(default)* | Build a Tethys index from `--genomes_dir`, profile `--samplesheet`, and merge outputs |
+| `build` | Build a reusable Tethys index (`${outdir}/build/tethys/index`) from `--genomes_dir` |
+| `profile` | Profile `--samplesheet` against an existing `--index_dir` (skips clustering/annotation) and merge outputs |
+| `merge` | Rebuild merged NetCDF files under `${outdir}/artifacts/` from existing sample profile tables |
+
+---
+
+## Choosing and Preparing Genomes
+
+`tethys-nf` is **strictly reference-based** and does **not** ship a default global genome database. Reads are not assembled or translated de novo: `PROFILE_TAX` (Sylph) detects only genomes present in your index (`--estimate-unknown` accounts for unmapped reads in `Sequence_abundance`), and `PROFILE_FUNC` (Salmon) quantifies only KO-annotated CDSs extracted from `--genomes_dir`. Any organism or gene absent from the index goes unmapped.
+
+You either build an index once from a genome directory (`--mode build` or `--mode all`), or profile reads against an index that was already built (`--mode profile --index_dir`).
+
+### How genome choice interacts with pangenome profiling
+- **One representative per species (e.g., a subset of GTDB species representatives):** Each genome forms its own single-member cluster (`PSLC-#####`). You get species-level taxonomic and core functional profiling, without intraspecific accessory genes.
+- **Multiple strains per species (pangenome profiling):** Include multiple conspecific isolates or MAGs (e.g., 95%–99% ANI), or combine a public backbone (such as GTDB or UHGG representatives) with your own study MAGs. Skani automatically groups conspecific genomes into shared `PSLC-#####` clusters while retaining every member's annotated CDSs in the Salmon index—so strain-level accessory genes are quantified per genome and summed into species-level totals in the `genome_clusters` tables.
+- **Large, redundant MAG collections:** Because every genome in `--genomes_dir` goes through Pyrodigal, KOfamScan, and Salmon indexing, **dereplicate near-identical MAGs (e.g., ≥99% ANI with `dRep` or `skani`) first** if you have thousands of redundant bins. That keeps annotation time and index size practical while preserving strain-level pangenome diversity.
+- **Starting from a generalist database like GTDB (two-stage workflow):** Do **not** pass all of GTDB (~143k–200k species representatives) directly to `--mode build`, as annotating every genome with KOfamScan is impractical. Instead:
+  1. Screen your cohort's reads against Sylph's prebuilt full-GTDB `.syldb` sketch (seconds per sample) to identify which species are actually present across your dataset (typically 50–1,500 species).
+  2. Retrieve only those detected GTDB genomes (optionally adding conspecific strains for pangenome coverage and/or your own study MAGs), and pass that cohort-specific folder to `tethys-nf --mode build` (or `--mode all`).
+  *(Alternatively, start from a compact biome-specific catalogue such as UHGG/MGnify gut genomes, NCBI RefSeq assemblies as in [TUTORIAL.md](TUTORIAL.md), or a prebuilt index shared by a collaborator.)*
+
+### Input formatting rules (`--genomes_dir`)
+1. **Uncompressed FASTA only:** Place assemblies anywhere inside `--genomes_dir` (subdirectories are discovered recursively) as uncompressed `.fna`, `.fa`, or `.fasta` files (decompress `.gz` files first).
+2. **Unique filenames:** Every genome must have a unique filename across the entire `--genomes_dir` tree; the filename stem becomes `id_genome`.
+3. **Zero-KO genomes:** Assemblies with no KOfam hits are excluded from the index and listed in `build/tethys/preprocess/genomes_excluded.list`.
+4. **Short-read prep:** For host-associated metagenomes (e.g., stool), quality-trim and remove host reads before profiling.
+
+> **Planned for v1.1:** Automated Sylph-against-GTDB cohort pre-filtering, direct ingestion of pre-annotated genome collections (such as EBI MGnify biome catalogues, bypassing Pyrodigal and KOfamScan), an `eggNOG-mapper` annotation backend, and replacing CheckM2 with CheckM 1.4+.
 
 ---
 
