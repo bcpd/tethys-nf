@@ -13,29 +13,26 @@ process TETHYS_INDEX {
 
   stage:
   stageAs assemblies, 'genomes/*'
-  stageAs pathway_db, 'pathway/database.pkl.gz'
+  stageAs pathway_db, 'pathway/pathway_input'
 
   output:
   index: Path = file('build/tethys/index')
 
   script:
-  def cloud = workflow.profile.tokenize(',').contains('awsbatch')
+  def profiles = workflow.profile.tokenize(',')
+  def cloud = profiles.contains('awsbatch')
+  def useStagedGenomes = cloud || profiles.contains('docker') || params.mgnify_dir != null || params.mgnify_manifest != null || params.gtdb_syldb != null
   def genomeList = "${preprocess_dir}/genomes.tsv.gz"
-  def indexGenomes = cloud ? 'staged-genomes.tsv' : genomeList
-  def pathwayArg = pathway_db ? '--pathway_database "pathway/database.pkl.gz"' : ''
-  def prepareInputs = ''
-  if( cloud ) {
-    def expected = env('TETHYS_PATHWAY_DB_SHA256') ?: ''
-    if( !(expected ==~ /[0-9a-fA-F]{64}/) ) {
-      throw new IllegalArgumentException('TETHYS_PATHWAY_DB_SHA256 must identify the frozen pathway database')
-    }
-    prepareInputs = """
+  def indexGenomes = useStagedGenomes ? 'staged-genomes.tsv' : genomeList
+  def packagedPathway = !cloud && params.pathway_db?.toString()?.trim()?.toLowerCase() == 'packaged'
+  def shaArg = (!cloud && params.pathway_db_sha256 != null) ? "--pathway_database_sha256 '${params.pathway_db_sha256.toString().trim()}'" : ''
+  def pathwayArg = packagedPathway ? "--pathway_database packaged ${shaArg}".trim() : (pathway_db ? "--pathway_database \"pathway/pathway_input\" ${shaArg}".trim() : '')
+  def rewriteStagedGenomes = useStagedGenomes ? """
     python - "${genomeList}" <<'PY'
 import csv
 import gzip
 import sys
 from pathlib import Path
-from importlib.resources import files
 
 with gzip.open(sys.argv[1], 'rt', newline='') as source, open('staged-genomes.tsv', 'w', newline='') as target:
     writer = csv.writer(target, delimiter='\\t', lineterminator='\\n')
@@ -44,8 +41,20 @@ with gzip.open(sys.argv[1], 'rt', newline='') as source, open('staged-genomes.ts
         if staged.stem != genome or not staged.is_file():
             raise ValueError(f'Missing staged assembly for {genome}: {locator}')
         writer.writerow([genome, staged])
+PY
+  """ : ''
+  def prepareCloudPathway = ''
+  if( cloud ) {
+    def expected = env('TETHYS_PATHWAY_DB_SHA256') ?: ''
+    if( !(expected ==~ /[0-9a-fA-F]{64}/) ) {
+      throw new IllegalArgumentException('TETHYS_PATHWAY_DB_SHA256 must identify the frozen pathway database')
+    }
+    prepareCloudPathway = """
+    python <<'PY'
+from pathlib import Path
+from importlib.resources import files
 
-pathway = ${pathway_db ? "Path('pathway/database.pkl.gz')" : "files('kegg_pathway_profiler').joinpath('data/database.pkl.gz')"}
+pathway = ${pathway_db ? "Path('pathway/pathway_input')" : "files('kegg_pathway_profiler').joinpath('data/database.pkl.gz')"}
 if not pathway.is_file():
     raise FileNotFoundError('Missing frozen pathway database; supply --pathway_db')
 Path('pathway-source').symlink_to(Path(pathway).resolve())
@@ -58,13 +67,25 @@ PY
   set -eu
   export PYTHONPATH="${projectDir}:\${PYTHONPATH:-}"
   mkdir -p build/tethys
-  ${prepareInputs}
-  python "${projectDir}/bin/tethys-index.py" \
-    -f "${preprocess_dir}/cds.fasta.gz" \
-    -m "${preprocess_dir}/feature_mapping.tsv.gz" \
-    -g "${indexGenomes}" \
-    -d build/tethys/index \
-    -p ${task.cpus} \
-    ${pathwayArg}
+  ${rewriteStagedGenomes}
+  ${prepareCloudPathway}
+  if [ -f "${preprocess_dir}/annotation_metadata.json" ]; then
+    python "${projectDir}/bin/tethys-index.py" \
+      -f "${preprocess_dir}/cds.fasta.gz" \
+      -m "${preprocess_dir}/feature_mapping.tsv.gz" \
+      -g "${indexGenomes}" \
+      -d build/tethys/index \
+      -p ${task.cpus} \
+      ${pathwayArg} \
+      --annotation_metadata "${preprocess_dir}/annotation_metadata.json"
+  else
+    python "${projectDir}/bin/tethys-index.py" \
+      -f "${preprocess_dir}/cds.fasta.gz" \
+      -m "${preprocess_dir}/feature_mapping.tsv.gz" \
+      -g "${indexGenomes}" \
+      -d build/tethys/index \
+      -p ${task.cpus} \
+      ${pathwayArg}
+  fi
   """
 }

@@ -10,7 +10,7 @@ from pathlib import Path
 
 
 REPO = Path(__file__).resolve().parents[1]
-MERGE_DEPS = ("pandas", "pyarrow", "xarray", "h5netcdf", "tqdm", "pyexeggutor", "kegg_pathway_profiler")
+MERGE_DEPS = ("pandas", "pyarrow", "xarray", "h5netcdf", "tqdm", "pyexeggutor", "kegg_pathways_completeness")
 
 PROFILE_SCRIPT = """
 import argparse
@@ -71,7 +71,9 @@ class WorkflowTests(unittest.TestCase):
 
         scripts = self.root / "bin"
         scripts.mkdir()
-        (scripts / "python").symlink_to(sys.executable)
+        py_wrapper = scripts / "python"
+        py_wrapper.write_text(f'#!/bin/sh\nexec "{sys.executable}" "$@"\n')
+        py_wrapper.chmod(0o755)
         for name in ("taxonomy", "pathway"):
             (scripts / f"tethys-profile-{name}.py").write_text(PROFILE_SCRIPT)
         (scripts / "tethys-merge.py").write_text(MERGE_SCRIPT)
@@ -314,9 +316,11 @@ touch "$output/quality_report.tsv"
             "assert sorted(p.read_text() for p in Path('genomes').iterdir()) == ['first', 'second']\n"
             "Path('build/tethys/index').mkdir()\n"
         )
+        pathway_db = self.root / "pathway.pkl.gz"
+        pathway_db.write_bytes(b"stub-pathway")
         self.run_workflow(
             "--mode", "build", "--genomes_dir", str(genomes), "--checkm2_db", str(db.parent),
-            "--kofam_db", str(kofam), "--outdir", "results", "-with-trace", "build.tsv",
+            "--kofam_db", str(kofam), "--pathway_db", str(pathway_db), "--outdir", "results", "-with-trace", "build.tsv",
         )
         with (self.root / "build.tsv").open() as handle:
             tasks = [row["name"].split(":")[-1].split()[0] for row in csv.DictReader(handle, delimiter="\t")]

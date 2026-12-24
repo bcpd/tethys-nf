@@ -1,11 +1,112 @@
 #!/usr/bin/env python
-import sys,os, argparse, warnings, subprocess
+import ast, hashlib, json, re, sys, os, argparse, warnings, subprocess
 from collections import defaultdict
+from pathlib import Path
 from pandas.errors import EmptyDataError
-import pyfastx
 from tqdm import tqdm
 
 __program__ = os.path.split(sys.argv[0])[-1]
+
+_SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+
+
+def parse_feature_collection(raw: str, *, line_no: int | None = None) -> set[str]:
+    """Safely parse a serialized collection of feature strings without eval()."""
+    loc = f" at line {line_no}" if line_no is not None else ""
+    text = (raw or "").strip()
+    if not text:
+        raise ValueError(f"Empty feature collection{loc}")
+    try:
+        parsed = ast.literal_eval(text)
+    except (ValueError, SyntaxError, TypeError, MemoryError, RecursionError) as exc:
+        raise ValueError(f"Invalid feature collection literal{loc}: {text[:80]!r}") from exc
+    if not isinstance(parsed, (set, frozenset, list, tuple)):
+        raise ValueError(
+            f"Feature collection{loc} must be a set/list/tuple of strings, got {type(parsed).__name__}"
+        )
+    if not parsed:
+        raise ValueError(f"Feature collection{loc} must not be empty")
+    out: set[str] = set()
+    for item in parsed:
+        if not isinstance(item, str) or not item.strip():
+            raise ValueError(f"Feature collection{loc} contains invalid feature token: {item!r}")
+        out.add(item.strip())
+    return out
+
+
+def sha256_file(path: str | Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def md5_file(path: str | Path) -> str:
+    h = hashlib.md5()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def verify_file_sha256(path: str | Path, expected_sha256: str, label: str = "file") -> str:
+    expected = (expected_sha256 or "").strip()
+    if not _SHA256_HEX_RE.fullmatch(expected):
+        raise ValueError(f"Invalid expected SHA-256 for {label}: {expected_sha256!r} (expected 64 hex chars)")
+    target = Path(path)
+    if not target.is_file():
+        raise FileNotFoundError(f"Missing {label}: {target}")
+    actual = sha256_file(target)
+    if actual.lower() != expected.lower():
+        raise ValueError(
+            f"SHA-256 mismatch for {label} ({target}): expected {expected.lower()}, got {actual.lower()}"
+        )
+    return actual
+
+
+def verify_index_integrity(
+    index_directory: str | Path,
+    required_relpaths: list[str],
+    *,
+    expected_manifest_sha256: str | None = None,
+) -> None:
+    """Verify index manifest and pickle digests BEFORE any pickle.load() call."""
+    root = Path(index_directory)
+    manifest_path = root / "md5hashes.json"
+
+    if expected_manifest_sha256 is not None:
+        if not manifest_path.is_file():
+            raise FileNotFoundError(
+                f"Missing index manifest required by --index_manifest_sha256: {manifest_path}"
+            )
+        verify_file_sha256(manifest_path, expected_manifest_sha256, label="index md5hashes.json")
+
+    manifest: dict[str, str] | None = None
+    if manifest_path.is_file():
+        parsed = json.loads(manifest_path.read_text(encoding="utf-8"))
+        if not isinstance(parsed, dict):
+            raise ValueError(f"Malformed index manifest (expected JSON object): {manifest_path}")
+        manifest = {str(k): str(v) for k, v in parsed.items()}
+
+    for rel in required_relpaths:
+        target = root / rel
+        if not target.is_file():
+            raise FileNotFoundError(f"Missing required index artifact: {target}")
+        if manifest is not None:
+            expected_md5 = manifest.get(rel)
+            if expected_md5 is None:
+                if expected_manifest_sha256 is not None:
+                    raise ValueError(
+                        f"Index manifest {manifest_path} is missing digest entry for '{rel}'"
+                    )
+                continue
+            actual_md5 = md5_file(target)
+            if actual_md5.lower() != expected_md5.strip().lower():
+                raise ValueError(
+                    f"MD5 mismatch for index artifact '{rel}' ({target}): "
+                    f"expected {expected_md5.strip().lower()}, got {actual_md5.lower()}"
+                )
 
 from pyexeggutor import (
     open_file_reader,
@@ -20,6 +121,7 @@ from pyexeggutor import (
 
 @profile_peak_memory
 def process_genomic_databases_and_check_inputs(fasta, feature_mapping, genomes, logger, config):
+    import pyfastx
     genes_from_fasta = set()
     for id, seq in tqdm(pyfastx.Fasta(fasta, build_index=False), f"Loading fasta: {fasta}"):
         genes_from_fasta.add(id)
@@ -34,29 +136,29 @@ def process_genomic_databases_and_check_inputs(fasta, feature_mapping, genomes, 
         contains_genome_cluster_mapping = len(fields) == 4
         if len(fields) == 3:
             id_gene, features, id_genome  = fields
-            gene_to_data[id_gene]["features"] = eval(features)
+            gene_to_data[id_gene]["features"] = parse_feature_collection(features, line_no=1)
             gene_to_data[id_gene]["id_genome"] = id_genome
             gene_to_data[id_gene]["id_genome_cluster"] = None
             genome_to_data[id_genome]["id_genome_cluster"] = None
-            for line in tqdm(f, f"Loading feature mapping: {feature_mapping}"):
+            for line_no, line in enumerate(tqdm(f, f"Loading feature mapping: {feature_mapping}"), start=2):
                 line = line.strip()
                 if line:
                     id_gene, features, id_genome = line.split("\t")
-                    gene_to_data[id_gene]["features"] = eval(features)
+                    gene_to_data[id_gene]["features"] = parse_feature_collection(features, line_no=line_no)
                     gene_to_data[id_gene]["id_genome"] = id_genome
                     gene_to_data[id_gene]["id_genome_cluster"] = None
                     genome_to_data[id_genome]["id_genome_cluster"] = None
         elif len(fields) == 4:
             id_gene, features, id_genome, id_genome_cluster  = fields
-            gene_to_data[id_gene]["features"] = eval(features)
+            gene_to_data[id_gene]["features"] = parse_feature_collection(features, line_no=1)
             gene_to_data[id_gene]["id_genome"] = id_genome
             gene_to_data[id_gene]["id_genome_cluster"] = id_genome_cluster
             genome_to_data[id_genome]["id_genome_cluster"] = id_genome_cluster
-            for line in tqdm(f, f"Loading feature mapping with genome clusters: {feature_mapping}"):
+            for line_no, line in enumerate(tqdm(f, f"Loading feature mapping with genome clusters: {feature_mapping}"), start=2):
                 line = line.strip()
                 if line:
                     id_gene, features, id_genome, id_genome_cluster = line.split("\t")
-                    gene_to_data[id_gene]["features"] = eval(features)
+                    gene_to_data[id_gene]["features"] = parse_feature_collection(features, line_no=line_no)
                     gene_to_data[id_gene]["id_genome"] = id_genome
                     gene_to_data[id_gene]["id_genome_cluster"] = id_genome_cluster
                     genome_to_data[id_genome]["id_genome_cluster"] = id_genome_cluster
@@ -119,21 +221,30 @@ def update_genome_database_with_fasta_filepaths_and_check_inputs(index_directory
     return config, gene_to_data, genome_to_data
 
 def load_pathway_database_and_check_inputs(index_directory, gene_to_data, logger, config):
-    from pyexeggutor import read_pickle as _rp
-    pathway_to_data = _rp(os.path.join(index_directory, "database", "pathway_to_data.pkl.gz"))
+    from tethys.pathway_ebi import (
+        EBI_ENGINE_NAME,
+        MODULES_TABLE_FILENAME,
+        get_ebi_engine_version,
+        load_ko_to_modules,
+    )
+
+    modules_table_path = os.path.join(index_directory, "database", MODULES_TABLE_FILENAME)
+    module_to_kos, ko_to_modules = load_ko_to_modules(modules_table_path)
     features_from_data = set()
     for id_gene, data in gene_to_data.items():
         features_from_data.update(data["features"])
-    features_from_pathways = set()
-    for id_pathway, data in pathway_to_data.items():
-        features_from_pathways.update(set(data["ko_to_nodes"].keys()))
+    features_from_pathways = set(ko_to_modules.keys())
     overlapping = features_from_data & features_from_pathways
     if overlapping:
+        config["pathway_engine"] = EBI_ENGINE_NAME
+        config["pathway_engine_version"] = get_ebi_engine_version()
+        config["number_of_modules"] = len(module_to_kos)
         config["number_of_features_in_pathways"] = len(features_from_pathways)
         config["number_of_features_overlapping_in_pathways"] = len(overlapping)
     else:
         raise IndexError("No overlapping features between feature mapping and pathway DB")
-    config["timestamp"] = get_timestamp(); return config, pathway_to_data
+    config["timestamp"] = get_timestamp()
+    return config, module_to_kos
 
 def check_salmon_index(salmon_index_directory, logger):
     expected = ['seq.bin','info.json','pre_indexing.log','ref_indexing.log','ctable.bin','refAccumLengths.bin','mphf.bin','versionInfo.json','duplicate_clusters.tsv','ctg_offsets.bin','reflengths.bin','pos.bin','refseq.bin','complete_ref_lens.bin','rank.bin']

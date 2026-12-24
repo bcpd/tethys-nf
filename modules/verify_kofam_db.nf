@@ -51,18 +51,77 @@ PY
     """
   }
 
-  def dbDir = (kofam_param ?: "${projectDir}/databases/kofam").toString()
+  def explicitDb = (kofam_param != null && kofam_param.toString().trim() != '')
+  def dbDir = (explicitDb ? kofam_param : "${projectDir}/databases/kofam").toString()
   def dbDirEsc = shellQuote(dbDir)
   def downloaderEsc = shellQuote("${projectDir}/bin/tethys-download-kofam-db.py")
   def stubFlag = new File("${dbDir}/.stub").exists()
   task.ext.verified_dir = dbDir
 
   if( stubFlag ) {
+    if( explicitDb ) {
+      return """
+      set -euo pipefail
+      test -f '${dbDirEsc}/.stub'
+      """.stripIndent()
+    }
     return """
     set -euo pipefail
 
     mkdir -p '${dbDirEsc}/profiles'
     touch '${dbDirEsc}/ko_list'
+    """.stripIndent()
+  }
+
+  if( explicitDb ) {
+    return """
+    set -euo pipefail
+
+    if [ ! -d '${dbDirEsc}' ] || [ ! -d '${dbDirEsc}/profiles' ] || [ ! -s '${dbDirEsc}/ko_list' ]; then
+      echo "[VERIFY_KOFAM_DB] Explicit --kofam_db '${dbDir}' is read-only and missing profiles/ or non-empty ko_list." >&2
+      exit 1
+    fi
+
+    python - '${dbDirEsc}/ko_list' <<'PY'
+import sys
+from pathlib import Path
+with Path(sys.argv[1]).open('r', encoding='utf-8') as handle:
+    header = handle.readline().split()[:1]
+    first_data = handle.readline().strip()
+    if header != ['knum'] or not first_data:
+        raise ValueError('Explicit --kofam_db ko_list is empty or missing knum header/entries')
+PY
+
+    sample_bad=0
+    count=0
+    while IFS= read -r -d '' hmm_file; do
+      [ -z "\$hmm_file" ] && continue
+      count=\$((count+1))
+      if ! head -c 12 "\$hmm_file" | grep -q "HMMER3"; then
+        sample_bad=1
+        break
+      fi
+      if python -c "import sys; data=open(sys.argv[1],'rb').read(4096); sys.exit(0 if 0 in data else 1)" "\$hmm_file"; then
+        sample_bad=1
+        break
+      fi
+      if ! hmmstat "\$hmm_file" >/dev/null 2>&1; then
+        sample_bad=1
+        break
+      fi
+      if [ "\$count" -ge 500 ]; then
+        break
+      fi
+    done < <(find '${dbDirEsc}/profiles' -type f -name "*.hmm" -print0 2>/dev/null || true)
+
+    hmm_n=\$(find '${dbDirEsc}/profiles' -type f -name "*.hmm" 2>/dev/null | wc -l | tr -d '[:space:]')
+    if [ -z "\$hmm_n" ]; then
+      hmm_n=0
+    fi
+    if [ "\$count" -eq 0 ] || [ "\$sample_bad" -eq 1 ] || [ "\$hmm_n" -lt 500 ]; then
+      echo "[VERIFY_KOFAM_DB] Explicit --kofam_db '${dbDir}' is read-only and contains incomplete or invalid HMM profiles (count=\${hmm_n})." >&2
+      exit 1
+    fi
     """.stripIndent()
   }
 

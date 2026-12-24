@@ -6,8 +6,13 @@ from tqdm import tqdm
 import pandas as pd
 import numpy as np
 import xarray as xr
-from kegg_pathway_profiler.pathways import pathway_coverage_wrapper
 from pyexeggutor import format_bytes, RunShellCommand, check_argument_choice
+from tethys.pathway_ebi import (
+    CompiledPathwayDatabase,
+    build_compiled_module_graphs,
+    calculate_ebi_pathway_coverage,
+    load_ko_to_modules,
+)
 from tethys.utils import find_profile_tables
 
 __program__ = os.path.split(sys.argv[0])[-1]
@@ -62,6 +67,12 @@ def reformat_gene_abundance(df_quant:pd.DataFrame, gene_to_data:dict):
         abundance = row['NumReads']; tpm = row['TPM']
         if abundance>0:
             idx.append((gene_to_data[id_gene]['id_genome'], id_gene)); vals.append([abundance, tpm])
+    if not idx:
+        return pd.DataFrame(
+            columns=['number_of_reads', 'tpm'],
+            index=pd.MultiIndex.from_tuples([], names=['id_genome', 'id_gene']),
+            dtype=float,
+        )
     return pd.DataFrame(vals, index=pd.MultiIndex.from_tuples(idx, names=['id_genome','id_gene']), columns=['number_of_reads','tpm'])
 
 def reformat_feature_abundance(df_gene_abundances:pd.DataFrame, gene_to_data:dict, split_feature_abundances:bool):
@@ -78,12 +89,24 @@ def reformat_feature_abundance(df_gene_abundances:pd.DataFrame, gene_to_data:dic
             if feats:
                 for f in feats: acc[(id_genome,f)] += [abundance, tpm]
         cols=["number_of_reads","tpm"]
+    if not acc:
+        return pd.DataFrame(
+            columns=cols,
+            index=pd.MultiIndex.from_tuples([], names=['id_genome', 'id_feature']),
+            dtype=float,
+        )
     return pd.DataFrame(acc, index=cols).T.rename_axis(index=['id_genome','id_feature'])
 
 def build_wide_feature_prevalence_matrix(df_feature_abundance:pd.DataFrame, threshold:float=0.0):
+    if df_feature_abundance.empty:
+        return pd.DataFrame(
+            index=pd.Index([], name='id_genome', dtype=object),
+            columns=pd.Index([], name='id_feature', dtype=object),
+            dtype=np.int32,
+        )
     genomes = sorted(df_feature_abundance.index.get_level_values(0).unique()); features = sorted(df_feature_abundance.index.get_level_values(1).unique())
     gi = {g:i for i,g in enumerate(genomes)}; fj = {f:j for j,f in enumerate(features)}
-    M = np.zeros((len(genomes), len(features)), dtype=int)
+    M = np.zeros((len(genomes), len(features)), dtype=np.int32)
     for (g,f), v in tqdm(df_feature_abundance.iloc[:,0].items(), total=df_feature_abundance.shape[0]):
         if v>threshold: M[gi[g], fj[f]] += 1
     return pd.DataFrame(M, index=pd.Index(genomes,name='id_genome'), columns=pd.Index(features,name='id_feature'))
@@ -91,28 +114,51 @@ def build_wide_feature_prevalence_matrix(df_feature_abundance:pd.DataFrame, thre
 def build_feature_prevalence_dictionary(df_feature_prevalence_binary:pd.DataFrame):
     return {g:set(prevalence[lambda x: x>0].index) for g, prevalence in df_feature_prevalence_binary.iterrows()}
 
-def build_feature_pathway_dictionary(pathway_to_data:dict):
+def build_feature_pathway_dictionary(pathway_db):
     out = defaultdict(set)
-    for pid, data in pathway_to_data.items():
-        for ko in data['ko_to_nodes']: out[ko].add(pid)
-    return out
+    if isinstance(pathway_db, CompiledPathwayDatabase):
+        for ko, mods in pathway_db.ko_to_modules.items():
+            out[ko].update(mods)
+        return out
+    if isinstance(pathway_db, (str, Path)):
+        _mod_to_kos, ko_to_mods = load_ko_to_modules(pathway_db)
+        for ko, mods in ko_to_mods.items():
+            out[ko].update(mods)
+        return out
+    raise TypeError(
+        f"Expected CompiledPathwayDatabase or path to modules_table.tsv, got {type(pathway_db).__name__}"
+    )
 
-def calculate_pathway_coverage(genome_to_features:dict, pathway_to_data:dict):
-    cov = {}
-    for gid, feats in genome_to_features.items():
-        res = pathway_coverage_wrapper(evaluation_kos=feats, database=pathway_to_data, progressbar_description=f"Calculating pathway coverage: {gid}")
-        for pid, r in res.items(): cov[(gid,pid)] = r['coverage']
-    return cov
+def calculate_pathway_coverage(genome_to_features:dict, pathway_db):
+    db = (
+        pathway_db
+        if isinstance(pathway_db, CompiledPathwayDatabase)
+        else build_compiled_module_graphs(pathway_db)
+    )
+    return calculate_ebi_pathway_coverage(genome_to_features, db)
 
 def aggregate_pathway_abundance_and_append_coverage(df_feature_abundance:pd.DataFrame, feature_to_pathways:dict, coverages:dict, index_names=["id_genome","id_pathway"]):
+    cols = df_feature_abundance.columns.tolist() + ['coverage']
     mat = defaultdict(lambda: np.zeros(3, dtype=float))
     for (gid, feat), vals in df_feature_abundance.iterrows():
-        for pid in feature_to_pathways[feat]: mat[(gid,pid)][:-1] += vals
-    for key in mat: mat[key] += [0.0,0.0, coverages.get(key, 0.0)]
-    df = pd.DataFrame(mat, index=df_feature_abundance.columns.tolist()+['coverage']).T
-    df.index.names = index_names; return df
+        for pid in feature_to_pathways.get(feat, ()):
+            mat[(gid, pid)][:-1] += vals
+    if not mat:
+        empty_index = pd.MultiIndex.from_tuples([], names=index_names)
+        return pd.DataFrame(columns=cols, index=empty_index, dtype=float)
+    for key in mat:
+        mat[key] += [0.0, 0.0, coverages.get(key, 0.0)]
+    df = pd.DataFrame(mat, index=cols).T
+    df.index.names = index_names
+    return df
 
 def aggregate_feature_abundance_for_clusters(df_feature_abundance:pd.DataFrame, genome_to_data:dict):
+    if df_feature_abundance.empty:
+        return pd.DataFrame(
+            columns=df_feature_abundance.columns.tolist(),
+            index=pd.MultiIndex.from_tuples([], names=['id_genome_cluster', 'id_feature']),
+            dtype=float,
+        )
     def f(x): gid, feat = x; return (genome_to_data[gid]['id_genome_cluster'], feat)
     out = df_feature_abundance.groupby(f).sum(); out.index = pd.MultiIndex.from_tuples(out.index, names=['id_genome_cluster','id_feature']); return out
 
@@ -148,6 +194,41 @@ def merge_pathway_profiling_tables_as_xarray(profiling_directory:str, data_type:
         for fp in tqdm(fps, f"Merging {level}-level {data_type.replace('_',' ')}"):
             df = pd.read_parquet(fp); add_profile_table(out, fp, xr.DataArray(df.values, coords=[(level, df.index), (varlbl, df.columns)]))
     X = xr.concat(out.values(), dim='samples'); X['samples'] = list(out.keys())
-    if data_type in {"feature_prevalence-binary","feature_prevalence"}: X = X.astype(np.int8); X = X.fillna(0) if fillna_with_zeros else X
-    else: X = X.astype(np.float32); X = X.fillna(0.0) if fillna_with_zeros else X
+    if data_type in {"feature_prevalence-binary", "feature_prevalence"}:
+        target_dtype = np.int8 if data_type == "feature_prevalence-binary" else np.int32
+        fill_sentinel = target_dtype(-1)
+        vals = X.values
+        if vals.dtype.kind == "f":
+            nan_mask = np.isnan(vals)
+            non_nan = vals[~nan_mask]
+        else:
+            nan_mask = np.zeros(vals.shape, dtype=bool)
+            non_nan = vals.ravel()
+
+        if non_nan.size > 0:
+            if not np.all(np.isfinite(non_nan)):
+                raise ValueError(f"Non-finite values in {data_type} ({level})")
+            if data_type == "feature_prevalence-binary":
+                if not np.all((non_nan == 0) | (non_nan == 1)):
+                    raise ValueError(f"{data_type} ({level}) contains values outside {{0, 1}}")
+            else:
+                if np.any(non_nan < 0) or np.any(non_nan > np.iinfo(np.int32).max):
+                    raise ValueError(f"{data_type} ({level}) contains counts outside [0, int32.max]")
+                if not np.all(np.equal(np.mod(non_nan, 1), 0)):
+                    raise ValueError(f"{data_type} ({level}) contains non-integer counts")
+
+        has_missing = bool(np.any(nan_mask))
+        if fillna_with_zeros:
+            filled = np.where(nan_mask, 0, vals) if has_missing else vals
+            X = xr.DataArray(filled.astype(target_dtype), coords=X.coords, dims=X.dims)
+        elif has_missing:
+            encoded = np.where(nan_mask, fill_sentinel, vals).astype(target_dtype)
+            X = xr.DataArray(encoded, coords=X.coords, dims=X.dims)
+            X.encoding["_FillValue"] = fill_sentinel
+        else:
+            X = xr.DataArray(vals.astype(target_dtype), coords=X.coords, dims=X.dims)
+    else:
+        X = X.astype(np.float32)
+        if fillna_with_zeros:
+            X = X.fillna(0.0)
     return X

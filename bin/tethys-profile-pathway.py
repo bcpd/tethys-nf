@@ -18,6 +18,13 @@ from pyexeggutor import (
 )
 from tethys.index import(
     check_salmon_index,
+    verify_file_sha256,
+    verify_index_integrity,
+)
+from tethys.pathway_ebi import (
+    EBI_ENGINE_NAME,
+    MODULES_TABLE_FILENAME,
+    build_compiled_module_graphs,
 )
 
 from tethys.profile_pathway import(
@@ -78,6 +85,7 @@ def main(args=None):
     parser_io.add_argument("-n", "--name", type=str, required=True)
     parser_io.add_argument("-o","--project_directory", type=str, default="tethys_output/profiling/pathway")
     parser_io.add_argument("-d","--index_directory", type=str, required=True)
+    parser_io.add_argument("--index_manifest_sha256", type=str, default=None, help="Optional expected 64-hex SHA-256 digest of index/md5hashes.json verified before loading pickles")
     parser_io.add_argument("-f","--output_format", type=str, choices={"tsv", "parquet"}, default="parquet")
 
     parser_utility = parser.add_argument_group('Utility arguments')
@@ -148,10 +156,11 @@ def main(args=None):
     if not os.path.exists(opts.salmon_executable):
         raise FileNotFoundError(f"salmon executable not found: {opts.salmon_executable}")
 
+    needs_samtools = bool(opts.salmon_include_mappings and opts.alignment_format in {"bam", "sorted.bam"})
     if not opts.samtools_executable:
         samtools_in_path = shutil.which("samtools")
-        opts.samtools_executable = samtools_in_path or os.path.join(bin_directory, "samtools")
-    if not os.path.exists(opts.samtools_executable):
+        opts.samtools_executable = samtools_in_path or (os.path.join(bin_directory, "samtools") if needs_samtools else "")
+    if needs_samtools and not os.path.exists(opts.samtools_executable):
         raise FileNotFoundError(f"samtools executable not found: {opts.samtools_executable}")
     
     config = read_json(os.path.join(opts.index_directory, "config.json"))
@@ -170,12 +179,43 @@ def main(args=None):
     logger.info(f"Checking genome metadata: {genome_data_filepath}")
     check_file(genome_data_filepath, minimum_filesize=48)
     
+    pathway_data_filepath = None
     if config.get("contains_pathways", False):
-        pathway_data_filepath = os.path.join(opts.index_directory, "database", "pathway_to_data.pkl.gz")
-        logger.info(f"Checking pathway metadata: {pathway_data_filepath}")
-        check_file(pathway_data_filepath, minimum_filesize=48)
+        declared_engine = config.get("pathway_engine")
+        if declared_engine and declared_engine != EBI_ENGINE_NAME:
+            raise ValueError(
+                f"Unsupported pathway engine '{declared_engine}' in index {opts.index_directory}; "
+                f"expected '{EBI_ENGINE_NAME}'."
+            )
+        pathway_data_filepath = os.path.join(opts.index_directory, "database", MODULES_TABLE_FILENAME)
+        if not os.path.isfile(pathway_data_filepath):
+            legacy_pkl = os.path.join(opts.index_directory, "database", "pathway_to_data.pkl.gz")
+            if os.path.isfile(legacy_pkl):
+                raise ValueError(
+                    f"Index {opts.index_directory} uses legacy pathway pickle (database/pathway_to_data.pkl.gz) "
+                    f"rather than EMBL-EBI '{MODULES_TABLE_FILENAME}'. Rebuild the index with "
+                    f"'{EBI_ENGINE_NAME}' or profile with tethys-nf v1.0.0."
+                )
+            raise FileNotFoundError(f"Missing pathway modules table in index: {pathway_data_filepath}")
+        logger.info(f"Checking pathway definitions: {pathway_data_filepath}")
+        check_file(pathway_data_filepath, minimum_filesize=16)
     else:
         logger.warning("No pathways available in index; pathway abundances/coverage will be omitted")
+
+    required_artifacts = ["database/gene_to_data.pkl.gz", "database/genome_to_data.pkl.gz"]
+    if config.get("contains_pathways", False):
+        required_artifacts.append(f"database/{MODULES_TABLE_FILENAME}")
+    verify_index_integrity(
+        opts.index_directory,
+        required_artifacts,
+        expected_manifest_sha256=opts.index_manifest_sha256,
+    )
+    if config.get("contains_pathways", False) and config.get("pathway_db_sha256"):
+        verify_file_sha256(
+            pathway_data_filepath,
+            config["pathway_db_sha256"],
+            label=f"index {MODULES_TABLE_FILENAME}",
+        )
 
     output_directory = os.path.join(opts.project_directory, opts.name)
     os.makedirs(output_directory, exist_ok=True)
@@ -212,8 +252,9 @@ def main(args=None):
     filepath_quantsf = os.path.join(output_directory, "intermediate", "quant.sf")
     if opts.salmon_gzip:
         filepath_quantsf += ".gz"
-    df_quant = pd.read_csv(filepath_quantsf, sep="\t", index_col=0)
-    df_gene_abundance = reformat_gene_abundance(df_quant, read_pickle(os.path.join(opts.index_directory, "database", "gene_to_data.pkl.gz")))
+    df_quant = pd.read_csv(filepath_quantsf, sep="\t", dtype={"Name": str}, keep_default_na=False).set_index("Name")
+    gene_to_data = read_pickle(os.path.join(opts.index_directory, "database", "gene_to_data.pkl.gz"))
+    df_gene_abundance = reformat_gene_abundance(df_quant, gene_to_data)
     if opts.output_format == "parquet":
         df_gene_abundance[["number_of_reads"]].to_parquet(gene_abundance_base+".number_of_reads.parquet", index=True)
         df_gene_abundance[["tpm"]].to_parquet(gene_abundance_base+".tpm.parquet", index=True)
@@ -221,7 +262,7 @@ def main(args=None):
         df_gene_abundance[["number_of_reads"]].to_csv(gene_abundance_base+".number_of_reads.tsv.gz", sep="\t")
         df_gene_abundance[["tpm"]].to_csv(gene_abundance_base+".tpm.tsv.gz", sep="\t")
         
-    df_feature_abundance = reformat_feature_abundance(df_gene_abundance, read_pickle(os.path.join(opts.index_directory, "database", "gene_to_data.pkl.gz")), split_feature_abundances=not opts.no_split_feature_abundances)
+    df_feature_abundance = reformat_feature_abundance(df_gene_abundance, gene_to_data, split_feature_abundances=not opts.no_split_feature_abundances)
     if opts.output_format == "parquet":
         # unscaled columns may be present; write consistent names
         cols = [c for c in df_feature_abundance.columns if c.startswith("number_of_reads")]
@@ -241,16 +282,19 @@ def main(args=None):
     else:
         df_feature_prevalence.to_csv(feature_prev_base+".tsv.gz", sep="\t")
         (df_feature_prevalence>0).astype(int).to_csv(feature_prev_bin_base+".tsv.gz", sep="\t")
-        
+
+    compiled_pathway_db = None
+    feature_to_pathways = None
     if config.get("contains_pathways", False):
+        compiled_pathway_db = build_compiled_module_graphs(pathway_data_filepath)
+        feature_to_pathways = build_feature_pathway_dictionary(compiled_pathway_db)
         genome_to_features = build_feature_prevalence_dictionary((df_feature_prevalence>0).astype(int))
-        feature_to_pathways = build_feature_pathway_dictionary(read_pickle(os.path.join(opts.index_directory, "database", "pathway_to_data.pkl.gz")))
-        coverages = calculate_pathway_coverage(genome_to_features, read_pickle(os.path.join(opts.index_directory, "database", "pathway_to_data.pkl.gz")))
+        coverages = calculate_pathway_coverage(genome_to_features, compiled_pathway_db)
         pathway_abundance_base = os.path.join(output_directory, "output", f"pathway_abundances.{level}s")
         df_pathway_abundances = aggregate_pathway_abundance_and_append_coverage(df_feature_abundance, feature_to_pathways, coverages, index_names = [f"id_{level}", "id_pathway"])
         _write_pathway_tables(df_pathway_abundances, pathway_abundance_base, opts.output_format)
 
-    if read_json(os.path.join(opts.index_directory, "config.json")).get("contains_genome_cluster_mapping", False):
+    if config.get("contains_genome_cluster_mapping", False):
         level="genome_cluster"
         genome_to_data = read_pickle(os.path.join(opts.index_directory, "database", "genome_to_data.pkl.gz"))
         df_feature_abundance_gc = aggregate_feature_abundance_for_clusters(df_feature_abundance, genome_to_data)
@@ -261,9 +305,22 @@ def main(args=None):
         prev_bin_base = os.path.join(output_directory, "output", f"feature_prevalence-binary.{level}s")
         prev_ratio_base = os.path.join(output_directory, "output", f"feature_prevalence-ratio.{level}s")
         genome_to_cluster = {genome: data["id_genome_cluster"] for genome, data in genome_to_data.items()}
-        df_feature_prevalence_gc = df_feature_prevalence.groupby(lambda x: genome_to_cluster[x]).sum()
-        cluster_sizes = pd.Series(genome_to_cluster).value_counts()
-        df_feature_prevalence_ratio_gc = df_feature_prevalence_gc.div(cluster_sizes, axis=0)
+        if df_feature_prevalence.empty:
+            df_feature_prevalence_gc = pd.DataFrame(
+                index=pd.Index([], name="id_genome_cluster", dtype=object),
+                columns=pd.Index([], name="id_feature", dtype=object),
+                dtype="int32",
+            )
+            df_feature_prevalence_ratio_gc = pd.DataFrame(
+                index=pd.Index([], name="id_genome_cluster", dtype=object),
+                columns=pd.Index([], name="id_feature", dtype=object),
+                dtype=float,
+            )
+        else:
+            df_feature_prevalence_gc = df_feature_prevalence.groupby(lambda x: genome_to_cluster[x]).sum()
+            df_feature_prevalence_gc.index.name = "id_genome_cluster"
+            cluster_sizes = pd.Series(genome_to_cluster).value_counts()
+            df_feature_prevalence_ratio_gc = df_feature_prevalence_gc.div(cluster_sizes.reindex(df_feature_prevalence_gc.index), axis=0)
         if opts.output_format == "parquet":
             df_feature_prevalence_gc.to_parquet(prev_base+".parquet", index=True)
             (df_feature_prevalence_gc>0).astype(int).to_parquet(prev_bin_base+".parquet", index=True)
@@ -274,11 +331,13 @@ def main(args=None):
             df_feature_prevalence_ratio_gc.to_csv(prev_ratio_base+".tsv.gz", sep="\t")
 
         if config.get("contains_pathways", False):
-            feature_to_pathways = build_feature_pathway_dictionary(read_pickle(os.path.join(opts.index_directory, "database", "pathway_to_data.pkl.gz")))
             df_path_gc = aggregate_feature_abundance_for_clusters(df_feature_abundance, genome_to_data)
-            df_prev_bin_gc = (df_feature_prevalence>0).astype(int).groupby(lambda x: genome_to_cluster[x]).sum()
+            if df_feature_prevalence.empty:
+                df_prev_bin_gc = df_feature_prevalence_gc
+            else:
+                df_prev_bin_gc = (df_feature_prevalence>0).astype(int).groupby(lambda x: genome_to_cluster[x]).sum()
             genome_to_features_gc = build_feature_prevalence_dictionary(df_prev_bin_gc)
-            coverages_gc = calculate_pathway_coverage(genome_to_features_gc, read_pickle(os.path.join(opts.index_directory, "database", "pathway_to_data.pkl.gz")))
+            coverages_gc = calculate_pathway_coverage(genome_to_features_gc, compiled_pathway_db)
             path_base = os.path.join(output_directory, "output", f"pathway_abundances.{level}s")
             df_pathway_gc = aggregate_pathway_abundance_and_append_coverage(df_path_gc, feature_to_pathways, coverages_gc, index_names = [f"id_{level}", "id_pathway"])
             _write_pathway_tables(df_pathway_gc, path_base, opts.output_format)

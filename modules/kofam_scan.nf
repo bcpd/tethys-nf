@@ -79,6 +79,12 @@ process KOFAM_SCAN {
 
   mkdir -p '${outdirEsc}'
 
+  if [ ! -s '${faaPathEsc}' ]; then
+    echo "[KOFAM] Empty protein FASTA for ${sampleId}; emitting empty result." >&2
+    : > '${outdirEsc}/${sampleId}.kofam.tsv'
+    exit 0
+  fi
+
   ${stageRelease}
   echo "[KOFAM] Using ${backend} backend for ${sampleId}" >&2
 
