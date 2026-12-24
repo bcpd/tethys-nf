@@ -273,7 +273,7 @@ class MgnifyWorkflowTests(unittest.TestCase):
         shutil.copytree(REPO / "bin", self.root / "bin", ignore=shutil.ignore_patterns("__pycache__"))
         (self.root / "bin" / "python").symlink_to(sys.executable)
         self.local_cfg = self.root / "test_override.config"
-        self.local_cfg.write_text("process.cpus = 1\nprocess.memory = '1 GB'\n", encoding="utf-8")
+        self.local_cfg.write_text("process.cpus = 1\nprocess.memory = '1 GB'\nprocess.resourceLimits = [ cpus: 1, memory: 2.GB ]\n", encoding="utf-8")
         self._install_mock_tools()
 
     def _install_mock_tools(self):

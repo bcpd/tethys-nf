@@ -473,10 +473,8 @@ class TestEbiProfileEndToEnd(unittest.TestCase):
             genomes.mkdir()
             (genomes / "g1.fna").write_text(">c1\nATGAAA\n", encoding="utf-8")
             kofam = root / "kofam"
-            (kofam / "profiles").mkdir(parents=True)
-            (kofam / "ko_list").write_text("knum\nK00036\n", encoding="utf-8")
-            for idx in range(500):
-                (kofam / "profiles" / f"K{idx:05d}.hmm").write_text("HMMER3/f\n", encoding="utf-8")
+            kofam.mkdir(parents=True)
+            (kofam / ".stub").touch()
 
             env = {
                 **os.environ,

@@ -685,7 +685,7 @@ class AnnotationWorkflowTests(unittest.TestCase):
 
         # Keep resource footprint minimal for fast offline test execution
         self.local_cfg = self.root / "test_override.config"
-        self.local_cfg.write_text("process.cpus = 1\nprocess.memory = '1 GB'\n", encoding="utf-8")
+        self.local_cfg.write_text("process.cpus = 1\nprocess.memory = '1 GB'\nprocess.resourceLimits = [ cpus: 1, memory: 2.GB ]\n", encoding="utf-8")
 
     def _install_mock_build_tools(self):
         scripts = self.root / "bin"
