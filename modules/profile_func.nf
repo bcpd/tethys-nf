@@ -31,6 +31,11 @@ process PROFILE_FUNC {
   def outdir = "profile/func"
   def stagedFastq1 = 'reads_1.fastq.gz'
   def stagedFastq2 = 'reads_2.fastq.gz'
+  def cloud = workflow.profile.tokenize(',').contains('awsbatch')
+  def includeMappings = cloud ? true : (params.salmon_include_mappings == true)
+  def alignFmt = cloud ? 'sam' : (params.salmon_alignment_format ?: 'sam').toString()
+  def mappingArgs = includeMappings ? "--salmon_include_mappings --alignment_format ${shellQuote(alignFmt)}" : ''
+  def publishMappingCmd = (!cloud && includeMappings) ? "mv profiling/sample/intermediate/mapped.${alignFmt} \"\$outdir/\$sample/output/\"" : ''
   """
   set -euo pipefail
   export PYTHONPATH=${shellQuote(projectDir)}:\${PYTHONPATH:-}
@@ -40,9 +45,10 @@ process PROFILE_FUNC {
   python ${shellQuote("${projectDir}/bin/tethys-profile-pathway.py")} \
     -1 ${shellQuote(stagedFastq1)} -2 ${shellQuote(stagedFastq2)} -n sample \
     -d ${shellQuote(index_dir)} -p ${shellQuote(task.cpus)} \
-    --salmon_include_mappings --alignment_format sam \
+    ${mappingArgs} \
     -o profiling
 
   mv profiling/sample/output "\$outdir/\$sample/"
+  ${publishMappingCmd}
   """
 }

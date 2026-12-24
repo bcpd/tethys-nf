@@ -1,0 +1,700 @@
+import csv
+import gzip
+import json
+import os
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+
+REPO = Path(__file__).resolve().parents[1]
+INGEST_SCRIPT = REPO / "bin" / "tethys-ingest-mgnify.py"
+
+
+def _can_run_nextflow() -> tuple[bool, str]:
+    if not shutil.which("nextflow"):
+        return False, "nextflow executable not found"
+    probe = subprocess.run(
+        ["nextflow", "-version"],
+        env={**os.environ, "NXF_OFFLINE": "true", "NXF_DISABLE_CHECK_LATEST": "true"},
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    if probe.returncode != 0:
+        return False, probe.stderr.strip() or probe.stdout.strip()
+    return True, ""
+
+
+def _write_gz(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with gzip.open(path, "wt", encoding="utf-8") as fh:
+        fh.write(text)
+
+
+def _create_mgnify_ftp_bundle(root: Path) -> None:
+    """Create a realistic 2-genome MGnify directory: nested FTP gzipped GFF+FNA + flat FFN + EBI sibling decoys."""
+    # Genome 1: nested EBI FTP layout with gzipped assembly, GFF3 (+ and - strand, IUPAC R/Y, %3B attr, ##FASTA), eggNOG, FAA
+    # Contig c1: 1..9 = ATGRYCAAA (len 9), 10..15 = TTTCAT (revcomp of TTTCAT = ATGAAA)
+    g1_dir = root / "species_catalogue" / "MGYG0000000" / "MGYG000000001" / "genome"
+    _write_gz(g1_dir / "MGYG000000001.fna.gz", ">c1\nATGRYCAAATTTCAT\n")
+    _write_gz(
+        g1_dir / "MGYG000000001.gff.gz",
+        "##gff-version 3\n"
+        "c1\tProdigal\tCDS\t1\t9\t.\t+\t0\tID=MGYG000000001_00001;product=foo%3Bbar%3Dbaz\n"
+        "c1\tProdigal\tCDS\t10\t15\t.\t-\t0\tID=MGYG000000001_00002;locus_tag=MGYG000000001_00002\n"
+        "##FASTA\n"
+        ">c1\nATGRYCAAATTTCAT\n",
+    )
+    _write_gz(
+        g1_dir / "MGYG000000001_eggNOG.tsv.gz",
+        "## emapper-2.1.12\n"
+        "#query\tseed_ortholog\tKEGG_ko\n"
+        "MGYG000000001_00001\ts1\tko:K00001,ko:K00002\n"
+        "MGYG000000001_00002\ts2\tko:K00003\n",
+    )
+    _write_gz(
+        g1_dir / "MGYG000000001.faa.gz",
+        ">MGYG000000001_00001\nMKT*\n>MGYG000000001_00002\nMK*\n",
+    )
+    # Non-assembly EBI sibling files that MUST be ignored
+    (g1_dir / "MGYG000000001_rRNA.fasta").write_text(">rrna\nACGT\n", encoding="utf-8")
+    (g1_dir / "MGYG000000001_pan-genome.fna").write_text(">pan\nACGT\n", encoding="utf-8")
+
+    # Genome 2: flat layout with direct .ffn and zero KOs (all '-')
+    g2_dir = root / "species_catalogue" / "MGYG0000000" / "MGYG000000002" / "genome"
+    g2_dir.mkdir(parents=True, exist_ok=True)
+    (g2_dir / "MGYG000000002.fna").write_text(">c2\nATGCCCGGG\n", encoding="utf-8")
+    (g2_dir / "MGYG000000002.ffn").write_text(">MGYG000000002_00001\nATGCCCGGG\n", encoding="utf-8")
+    (g2_dir / "MGYG000000002_eggNOG.tsv").write_text(
+        "## emapper-2.1.12\n#query\tseed_ortholog\tKEGG_ko\nMGYG000000002_00001\ts0\t-\n",
+        encoding="utf-8",
+    )
+    (g2_dir / "MGYG000000002.faa").write_text(">MGYG000000002_00001\nMPG*\n", encoding="utf-8")
+
+
+class MgnifyIngestCliTests(unittest.TestCase):
+    def _run_ingest(self, *args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, str(INGEST_SCRIPT), *args],
+            env={**os.environ, "PYTHONPATH": str(REPO)},
+            capture_output=True,
+            text=True,
+        )
+
+    def test_ingest_dir_extracts_gff3_iupac_revcomp_ignores_siblings_and_handles_zero_ko(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            mgnify_root = tmp / "mgnify"
+            _create_mgnify_ftp_bundle(mgnify_root)
+            out_dir = tmp / "out"
+
+            proc = self._run_ingest("--mgnify_dir", str(mgnify_root), "--require_faa", "-o", str(out_dir))
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+
+            # Uncompressed assemblies & CDS emitted for both genomes (siblings ignored)
+            self.assertEqual(
+                sorted(p.name for p in (out_dir / "assemblies").iterdir()),
+                ["MGYG000000001.fna", "MGYG000000002.fna"],
+            )
+            ffn1 = (out_dir / "cds" / "MGYG000000001.ffn").read_text(encoding="utf-8")
+            self.assertIn(">MGYG000000001_00001\nATGRYCAAA\n", ffn1)
+            # Minus strand 10..15 of ATGRYCAAATTTCAT is TTTCAT -> revcomp ATGAAA
+            self.assertIn(">MGYG000000001_00002\nATGAAA\n", ffn1)
+
+            with gzip.open(out_dir / "mgnify_annotations.tsv.gz", "rt", encoding="utf-8") as fh:
+                rows = [l.strip().split("\t") for l in fh if l.strip()]
+            self.assertEqual(rows[0], ["id_gene", "id_feature"])
+            self.assertEqual(
+                set(map(tuple, rows[1:])),
+                {
+                    ("MGYG000000001_00001", "K00001"),
+                    ("MGYG000000001_00001", "K00002"),
+                    ("MGYG000000001_00002", "K00003"),
+                },
+            )
+
+            prov = json.loads((out_dir / "mgnify_provenance.json").read_text(encoding="utf-8"))
+            self.assertEqual(prov["type"], "mgnify_preannotated")
+            self.assertEqual(prov["n_genomes"], 2)
+            self.assertEqual(prov["n_zero_ko_genomes"], 1)
+
+    def test_ingest_manifest_supports_relative_paths_and_split_cds(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            data = tmp / "bundle"
+            data.mkdir()
+            # Contig: 1..3=ATG, 4..6=NNN, 7..9=AAA -> split CDS (1..3 + 7..9) = ATGAAA
+            (data / "g1.fna").write_text(">c1\nATGNNNAAA\n", encoding="utf-8")
+            (data / "g1.gff").write_text(
+                "##gff-version 3\n"
+                "c1\tProkka\tCDS\t1\t3\t.\t+\t0\tID=cds1;locus_tag=LT_001\n"
+                "c1\tProkka\tCDS\t7\t9\t.\t+\t0\tID=cds1;locus_tag=LT_001\n",
+                encoding="utf-8",
+            )
+            # eggNOG uses locus_tag LT_001 instead of ID=cds1 -> must resolve unambiguously to LT_001
+            (data / "g1_eggNOG.tsv").write_text(
+                "#query\tKEGG_ko\nLT_001\tko:K00010\n",
+                encoding="utf-8",
+            )
+            manifest = tmp / "mgnify_manifest.csv"
+            manifest.write_text(
+                "genome_id,assembly,eggnog_tsv,gff,ffn,faa,mgnify_species_id,eggnog_db_version,catalog_version\n"
+                "MGYG010,bundle/g1.fna,bundle/g1_eggNOG.tsv,bundle/g1.gff,,,MGYG010,5.0.2,uhgg-v2.0.2\n",
+                encoding="utf-8",
+            )
+            out_dir = tmp / "out"
+            proc = self._run_ingest("--mgnify_manifest", str(manifest), "-o", str(out_dir))
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(
+                (out_dir / "cds" / "MGYG010.ffn").read_text(encoding="utf-8"),
+                ">LT_001\nATGAAA\n",
+            )
+            prov = json.loads((out_dir / "mgnify_provenance.json").read_text(encoding="utf-8"))
+            self.assertEqual(prov["catalog_version"], "uhgg-v2.0.2")
+            self.assertEqual(prov["db_version"], "5.0.2")
+
+            # Missing FAA when --require_faa is set must fail fast
+            proc_no_faa = self._run_ingest("--mgnify_manifest", str(manifest), "--require_faa", "-o", str(tmp / "out2"))
+            self.assertNotEqual(proc_no_faa.returncode, 0)
+            self.assertIn("faa", proc_no_faa.stderr.lower())
+
+            # Mismatched .faa (missing CDS gene ID) must fail validation
+            (data / "bad.faa").write_text(">OTHER_GENE\nMKT*\n", encoding="utf-8")
+            bad_mf = tmp / "bad_faa.csv"
+            bad_mf.write_text(
+                "genome_id,assembly,eggnog_tsv,gff,ffn,faa\n"
+                "MGYG010,bundle/g1.fna,bundle/g1_eggNOG.tsv,bundle/g1.gff,,bundle/bad.faa\n",
+                encoding="utf-8",
+            )
+            p_bad_faa = self._run_ingest("--mgnify_manifest", str(bad_mf), "-o", str(tmp / "out_bad_faa"))
+            self.assertNotEqual(p_bad_faa.returncode, 0)
+            self.assertIn("do not match CDS", p_bad_faa.stderr)
+
+            # GFF3 phase '.' and overlapping split CDS must be rejected
+            (data / "bad_phase.gff").write_text(
+                "##gff-version 3\nc1\tProkka\tCDS\t1\t6\t.\t+\t.\tID=cds1;locus_tag=LT_001\n",
+                encoding="utf-8",
+            )
+            bad_ph_mf = tmp / "bad_phase.csv"
+            bad_ph_mf.write_text(
+                "genome_id,assembly,eggnog_tsv,gff\n"
+                "MGYG010,bundle/g1.fna,bundle/g1_eggNOG.tsv,bundle/bad_phase.gff\n",
+                encoding="utf-8",
+            )
+            p_ph = self._run_ingest("--mgnify_manifest", str(bad_ph_mf), "-o", str(tmp / "out_ph"))
+            self.assertNotEqual(p_ph.returncode, 0)
+            self.assertIn("phase", p_ph.stderr.lower())
+
+            (data / "overlap.gff").write_text(
+                "##gff-version 3\n"
+                "c1\tProkka\tCDS\t1\t5\t.\t+\t0\tID=cds1;locus_tag=LT_001\n"
+                "c1\tProkka\tCDS\t4\t9\t.\t+\t0\tID=cds1;locus_tag=LT_001\n",
+                encoding="utf-8",
+            )
+            ov_mf = tmp / "ov.csv"
+            ov_mf.write_text(
+                "genome_id,assembly,eggnog_tsv,gff\n"
+                "MGYG010,bundle/g1.fna,bundle/g1_eggNOG.tsv,bundle/overlap.gff\n",
+                encoding="utf-8",
+            )
+            p_ov = self._run_ingest("--mgnify_manifest", str(ov_mf), "-o", str(tmp / "out_ov"))
+            self.assertNotEqual(p_ov.returncode, 0)
+            self.assertIn("Overlapping", p_ov.stderr)
+
+            # Disjoint CDSs carrying ID=x;Parent=a and locus_tag=x;Parent=b must NOT merge into one feature
+            (data / "alias_merge.gff").write_text(
+                "##gff-version 3\n"
+                "c1\tProkka\tCDS\t1\t3\t.\t+\t0\tID=x;Parent=a\n"
+                "c1\tProkka\tCDS\t7\t9\t.\t+\t0\tlocus_tag=x;Parent=b\n",
+                encoding="utf-8",
+            )
+            (data / "alias_egg.tsv").write_text("#query\tKEGG_ko\nx\tko:K00010\n", encoding="utf-8")
+            am_mf = tmp / "alias_merge.csv"
+            am_mf.write_text(
+                "genome_id,assembly,eggnog_tsv,gff\n"
+                "MGYG010,bundle/g1.fna,bundle/alias_egg.tsv,bundle/alias_merge.gff\n",
+                encoding="utf-8",
+            )
+            p_am = self._run_ingest("--mgnify_manifest", str(am_mf), "-o", str(tmp / "out_am"))
+            self.assertNotEqual(p_am.returncode, 0)
+            self.assertIn("collision", p_am.stderr.lower())
+
+    def test_ingest_rejects_ambiguous_variants_unmapped_kos_and_bad_gff_bounds(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            # Case 1: both .fna and .fna.gz present -> ambiguous variant
+            d1 = tmp / "ambig"
+            d1.mkdir()
+            (d1 / "M1.fna").write_text(">c1\nATGAAA\n", encoding="utf-8")
+            _write_gz(d1 / "M1.fna.gz", ">c1\nATGAAA\n")
+            (d1 / "M1.ffn").write_text(">M1_1\nATGAAA\n", encoding="utf-8")
+            (d1 / "M1_eggNOG.tsv").write_text("#query\tKEGG_ko\nM1_1\tK00001\n", encoding="utf-8")
+            p1 = self._run_ingest("--mgnify_dir", str(d1), "-o", str(tmp / "o1"))
+            self.assertNotEqual(p1.returncode, 0)
+
+            # Case 2: KO query missing from supplied .ffn -> must fail fast (100% resolution)
+            d2 = tmp / "unmapped"
+            d2.mkdir()
+            (d2 / "M2.fna").write_text(">c1\nATGAAA\n", encoding="utf-8")
+            (d2 / "M2.ffn").write_text(">M2_1\nATGAAA\n", encoding="utf-8")
+            (d2 / "M2_eggNOG.tsv").write_text("#query\tKEGG_ko\nM2_1\tK00001\nM2_999\tK00002\n", encoding="utf-8")
+            p2 = self._run_ingest("--mgnify_dir", str(d2), "-o", str(tmp / "o2"))
+            self.assertNotEqual(p2.returncode, 0)
+            self.assertIn("M2_999", p2.stderr)
+
+            # Case 3: out-of-bounds GFF3 coordinate -> must fail fast
+            d3 = tmp / "bounds"
+            d3.mkdir()
+            (d3 / "M3.fna").write_text(">c1\nATGAAA\n", encoding="utf-8")
+            (d3 / "M3.gff").write_text("c1\tP\tCDS\t1\t999\t.\t+\t0\tID=M3_1\n", encoding="utf-8")
+            (d3 / "M3_eggNOG.tsv").write_text("#query\tKEGG_ko\nM3_1\tK00001\n", encoding="utf-8")
+            p3 = self._run_ingest("--mgnify_dir", str(d3), "-o", str(tmp / "o3"))
+            self.assertNotEqual(p3.returncode, 0)
+
+
+class MgnifyWorkflowTests(unittest.TestCase):
+    def setUp(self):
+        ok, reason = _can_run_nextflow()
+        if not ok:
+            self.skipTest(f"Nextflow unavailable: {reason}")
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        shutil.copy(REPO / "main.nf", self.root)
+        shutil.copy(REPO / "nextflow.config", self.root)
+        shutil.copytree(REPO / "conf", self.root / "conf")
+        shutil.copytree(REPO / "modules", self.root / "modules")
+        shutil.copytree(REPO / "tethys", self.root / "tethys", ignore=shutil.ignore_patterns("__pycache__"))
+        shutil.copytree(REPO / "bin", self.root / "bin", ignore=shutil.ignore_patterns("__pycache__"))
+        (self.root / "bin" / "python").symlink_to(sys.executable)
+        self.local_cfg = self.root / "test_override.config"
+        self.local_cfg.write_text("process.cpus = 1\nprocess.memory = '1 GB'\nprocess.resourceLimits = [ cpus: 1, memory: 2.GB ]\n", encoding="utf-8")
+        self._install_mock_tools()
+
+    def _install_mock_tools(self):
+        scripts = self.root / "bin"
+        (scripts / "pyrodigal").write_text(
+            f"#!{sys.executable}\n"
+            "import sys\nfrom pathlib import Path\n"
+            "inp = Path(sys.argv[sys.argv.index('-i') + 1])\n"
+            "faa = Path(sys.argv[sys.argv.index('-a') + 1])\n"
+            "ffn = Path(sys.argv[sys.argv.index('-d') + 1])\n"
+            "gid = inp.stem\n"
+            "faa.write_text(f'>{gid}_1\\nMKTLLV*\\n')\n"
+            "ffn.write_text(f'>{gid}_1\\nATGAAAACC\\n')\n"
+            "print('##gff-version 3')\n",
+            encoding="utf-8",
+        )
+        (scripts / "pyrodigal").chmod(0o755)
+
+        (scripts / "skani").write_text(
+            "#!/bin/sh\n"
+            "while [ $# -gt 0 ]; do\n"
+            "  if [ \"$1\" = \"-o\" ]; then out=\"$2\"; shift; fi\n"
+            "  shift\n"
+            "done\n"
+            "printf 'Ref_file\\tQuery_file\\tANI\\tAlign_fraction_ref\\tAlign_fraction_query\\n' > \"$out\"\n",
+            encoding="utf-8",
+        )
+        (scripts / "skani").chmod(0o755)
+
+        (scripts / "emapper.py").write_text(
+            f"#!{sys.executable}\n"
+            "import sys\nfrom pathlib import Path\n"
+            "if '--version' in sys.argv:\n"
+            "    print('emapper-2.1.12'); sys.exit(0)\n"
+            "inp = Path(sys.argv[sys.argv.index('-i') + 1])\n"
+            "out_prefix = sys.argv[sys.argv.index('-o') + 1]\n"
+            "out_dir = Path(sys.argv[sys.argv.index('--output_dir') + 1])\n"
+            "out_dir.mkdir(parents=True, exist_ok=True)\n"
+            "ids = [l[1:].split()[0] for l in inp.read_text().splitlines() if l.startswith('>')]\n"
+            "lines = ['## emapper-2.1.12', '#query\\tseed_ortholog\\tKEGG_ko']\n"
+            "for q in ids: lines.append(f'{q}\\ts1\\tko:K00009')\n"
+            "(out_dir / f'{out_prefix}.emapper.annotations').write_text('\\n'.join(lines) + '\\n')\n",
+            encoding="utf-8",
+        )
+        (scripts / "emapper.py").chmod(0o755)
+
+        (scripts / "exec_annotation").write_text(
+            f"#!{sys.executable}\n"
+            "import sys\nfrom pathlib import Path\n"
+            "if '--version' in sys.argv:\n"
+            "    print('exec_annotation 1.3.0'); sys.exit(0)\n"
+            "out = Path(sys.argv[sys.argv.index('-o') + 1])\n"
+            "inp = Path(sys.argv[-1])\n"
+            "ids = [l[1:].split()[0] for l in inp.read_text().splitlines() if l.startswith('>')]\n"
+            "lines = ['#\\tgene name\\tKO\\tthrshld\\tscore\\tE-value\\tKO definition']\n"
+            "for q in ids: lines.append(f'*\\t{q}\\tK00009\\t100.0\\t150.0\\t1e-40\\tdesc')\n"
+            "out.write_text('\\n'.join(lines) + '\\n')\n",
+            encoding="utf-8",
+        )
+        (scripts / "exec_annotation").chmod(0o755)
+
+        (scripts / "tethys-preprocess.py").write_text(
+            f"#!{sys.executable}\n"
+            "import argparse, csv, gzip, json, shutil\nfrom pathlib import Path\n"
+            "p = argparse.ArgumentParser()\n"
+            "p.add_argument('-i', '--input', required=True)\n"
+            "p.add_argument('-a', '--annotations', required=True)\n"
+            "p.add_argument('-o', '--output_directory', required=True)\n"
+            "p.add_argument('-f', '--annotation_format', default='custom')\n"
+            "p.add_argument('--annotation_metadata', default=None)\n"
+            "p.add_argument('--strict_annotations', action='store_true')\n"
+            "args = p.parse_args()\n"
+            "out = Path(args.output_directory); out.mkdir(parents=True, exist_ok=True)\n"
+            "ko_map = {}\n"
+            "with gzip.open(args.annotations, 'rt') as fh:\n"
+            "    for idx, line in enumerate(fh):\n"
+            "        if idx == 0 or not line.strip(): continue\n"
+            "        g, k = line.strip().split('\\t')[:2]\n"
+            "        ko_map.setdefault(g, set()).add(k)\n"
+            "retained = []\n"
+            "with open(args.input) as fh, gzip.open(out / 'feature_mapping.tsv.gz', 'wt') as fm:\n"
+            "    for row in csv.reader(fh, delimiter='\\t'):\n"
+            "        gid, asm, cds = row[0], row[1], row[2]\n"
+            "        has_ko = False\n"
+            "        for l in Path(cds).read_text().splitlines():\n"
+            "            if l.startswith('>'):\n"
+            "                gene = l[1:].split()[0]\n"
+            "                if gene in ko_map:\n"
+            "                    has_ko = True\n"
+            "                    fm.write(f'{gene}\\t{sorted(ko_map[gene])}\\t{gid}\\n')\n"
+            "        if has_ko: retained.append((gid, asm))\n"
+            "with gzip.open(out / 'genomes.tsv.gz', 'wt') as gf:\n"
+            "    for gid, asm in retained: gf.write(f'{gid}\\t{asm}\\n')\n"
+            "with gzip.open(out / 'cds.fasta.gz', 'wt') as cf: cf.write('>ok\\nATG\\n')\n"
+            "if args.annotation_metadata:\n"
+            "    shutil.copyfile(args.annotation_metadata, out / 'annotation_metadata.json')\n",
+            encoding="utf-8",
+        )
+
+        (scripts / "tethys-index.py").write_text(
+            f"#!{sys.executable}\n"
+            "import argparse, json\nfrom pathlib import Path\n"
+            "p = argparse.ArgumentParser()\n"
+            "p.add_argument('-f', '--fasta')\n"
+            "p.add_argument('-m', '--feature_mapping')\n"
+            "p.add_argument('-g', '--genomes')\n"
+            "p.add_argument('-d', '--index_directory', required=True)\n"
+            "p.add_argument('-p', '--n_jobs', type=int, default=1)\n"
+            "p.add_argument('--pathway_database', default=None)\n"
+            "p.add_argument('--annotation_metadata', default=None)\n"
+            "args, _ = p.parse_known_args()\n"
+            "idx = Path(args.index_directory); idx.mkdir(parents=True, exist_ok=False)\n"
+            "cfg = {'contains_pathways': False, 'contains_genome_cluster_mapping': True}\n"
+            "if args.annotation_metadata:\n"
+            "    cfg.update(json.loads(Path(args.annotation_metadata).read_text()))\n"
+            "(idx / 'config.json').write_text(json.dumps(cfg, indent=2))\n",
+            encoding="utf-8",
+        )
+
+    def _run_nf(self, *args, expected_error: str | None = None):
+        arg_list = list(args)
+        if "--pathway_db" not in arg_list and ("build" in arg_list or "all" in arg_list):
+            pw = self.root / "pathway_stub.pkl.gz"
+            if not pw.exists():
+                pw.write_bytes(b"stub-pathway")
+            arg_list.extend(["--pathway_db", str(pw)])
+        env = {
+            **os.environ,
+            "PATH": f"{self.root / 'bin'}:{os.environ.get('PATH', '')}",
+            "NXF_OFFLINE": "true",
+            "NXF_DISABLE_CHECK_LATEST": "true",
+        }
+        res = subprocess.run(
+            ["nextflow", "run", "main.nf", "-c", str(self.local_cfg), "-ansi-log", "false", *arg_list],
+            cwd=self.root,
+            env=env,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            timeout=180,
+        )
+        if expected_error:
+            self.assertNotEqual(res.returncode, 0, res.stdout)
+            self.assertIn(expected_error, res.stdout)
+        else:
+            self.assertEqual(res.returncode, 0, res.stdout)
+        return res
+
+    def test_mgnify_only_bypasses_prodigal_and_annotation_backends(self):
+        mgnify_dir = self.root / "mgnify"
+        _create_mgnify_ftp_bundle(mgnify_dir)
+        outdir = self.root / "res_mgnify_only"
+
+        self._run_nf(
+            "--mode", "build",
+            "--mgnify_dir", str(mgnify_dir),
+            "--skip_checkm2", "true",
+            "--outdir", str(outdir),
+            "-with-trace", "mgnify_only.tsv",
+        )
+
+        with (self.root / "mgnify_only.tsv").open(encoding="utf-8") as fh:
+            tasks = [row["name"].split(":")[-1].split()[0] for row in csv.DictReader(fh, delimiter="\t")]
+        self.assertEqual(tasks.count("INGEST_MGNIFY"), 1)
+        self.assertEqual(tasks.count("PRODIGAL_PYRO"), 0)
+        self.assertEqual(tasks.count("KOFAM_SCAN"), 0)
+        self.assertEqual(tasks.count("EGGNOG_MAPPER"), 0)
+        self.assertEqual(tasks.count("VERIFY_KOFAM_DB"), 0)
+        self.assertEqual(tasks.count("VERIFY_EGGNOG_DB"), 0)
+        self.assertEqual(tasks.count("CLUSTER_SKANI"), 1)
+        self.assertEqual(tasks.count("TETHYS_INDEX"), 1)
+
+        cfg = json.loads((outdir / "build/tethys/index/config.json").read_text(encoding="utf-8"))
+        self.assertEqual(cfg["annotation_backend"], "eggnog")
+        self.assertEqual([s["type"] for s in cfg["annotation_provenance"]["sources"]], ["mgnify_preannotated"])
+
+    def test_mixed_annotation_guard_rejects_default_allows_eggnog_and_allows_override(self):
+        mgnify_dir = self.root / "mgnify"
+        _create_mgnify_ftp_bundle(mgnify_dir)
+        mag_dir = self.root / "mags"
+        mag_dir.mkdir()
+        (mag_dir / "study_mag_1.fna").write_text(">c1\nATGAAAACC\n", encoding="utf-8")
+
+        # 1. Default kofamscan + mgnify -> MUST fail at preflight with 0 tasks
+        self._run_nf(
+            "--mode", "build",
+            "--genomes_dir", str(mag_dir),
+            "--mgnify_dir", str(mgnify_dir),
+            "--skip_checkm2", "true",
+            "--outdir", str(self.root / "res_reject"),
+            expected_error="allow_mixed_annotations",
+        )
+        self.assertFalse((self.root / "res_reject").exists())
+
+        # 2. Parity with --annotation_backend eggnog -> succeeds without override
+        eggnog_db = self.root / "eggnog_db"
+        eggnog_db.mkdir()
+        conn = sqlite3.connect(eggnog_db / "eggnog.db")
+        conn.execute("CREATE TABLE version (version TEXT)")
+        conn.execute("INSERT INTO version VALUES ('5.0.2')")
+        conn.commit()
+        conn.close()
+        (eggnog_db / "eggnog.taxa.db").write_bytes(b"taxa")
+        (eggnog_db / "eggnog.taxa.db.traverse.pkl").write_bytes(b"traverse")
+        (eggnog_db / "eggnog_proteins.dmnd").write_bytes(b"dmnd")
+
+        out_parity = self.root / "res_parity"
+        self._run_nf(
+            "--mode", "build",
+            "--genomes_dir", str(mag_dir),
+            "--mgnify_dir", str(mgnify_dir),
+            "--annotation_backend", "eggnog",
+            "--eggnog_db", str(eggnog_db),
+            "--skip_checkm2", "true",
+            "--outdir", str(out_parity),
+            "-with-trace", "parity.tsv",
+        )
+        with (self.root / "parity.tsv").open(encoding="utf-8") as fh:
+            tasks = [row["name"].split(":")[-1].split()[0] for row in csv.DictReader(fh, delimiter="\t")]
+        self.assertEqual(tasks.count("PRODIGAL_PYRO"), 1)  # Only study_mag_1, NOT the 2 MGnify genomes!
+        self.assertEqual(tasks.count("EGGNOG_MAPPER"), 1)
+        cfg_p = json.loads((out_parity / "build/tethys/index/config.json").read_text(encoding="utf-8"))
+        self.assertEqual(cfg_p["annotation_backend"], "eggnog")
+        self.assertFalse(cfg_p["annotation_provenance"]["mixed_annotations_override"])
+        self.assertEqual(
+            {s["type"] for s in cfg_p["annotation_provenance"]["sources"]},
+            {"de_novo", "mgnify_preannotated"},
+        )
+
+        # 3. Explicit --allow_mixed_annotations true with kofamscan -> succeeds and marks mixed
+        kofam_db = self.root / "kofam_stub"
+        kofam_db.mkdir()
+        (kofam_db / ".stub").touch()
+        out_mixed = self.root / "res_mixed"
+        self._run_nf(
+            "--mode", "build",
+            "--genomes_dir", str(mag_dir),
+            "--mgnify_dir", str(mgnify_dir),
+            "--kofam_db", str(kofam_db),
+            "--allow_mixed_annotations", "true",
+            "--skip_checkm2", "true",
+            "--outdir", str(out_mixed),
+        )
+        cfg_m = json.loads((out_mixed / "build/tethys/index/config.json").read_text(encoding="utf-8"))
+        self.assertEqual(cfg_m["annotation_backend"], "mixed")
+        self.assertTrue(cfg_m["annotation_provenance"]["mixed_annotations_override"])
+        self.assertTrue((out_mixed / "build/tethys/genome_annotation_sources.tsv").is_file())
+
+        # 4. Clustered de-novo (exact) + MGnify + gzipped --mgnify_metadata (no gene_inventory.tsv.gz staging collision!)
+        mg_meta_gz = self.root / "mgnify_meta.tsv.gz"
+        _write_gz(mg_meta_gz, "Genome\tSpecies_rep\nMGYG000000001\tMGYG000000001\n")
+        out_clustered_mg = self.root / "res_clustered_mg"
+        clustered_args = (
+            "--mode", "build",
+            "--genomes_dir", str(mag_dir),
+            "--mgnify_dir", str(mgnify_dir),
+            "--mgnify_metadata", str(mg_meta_gz),
+            "--annotation_backend", "eggnog",
+            "--eggnog_db", str(eggnog_db),
+            "--cluster_proteins", "true",
+            "--protein_clustering_mode", "exact",
+            "--skip_checkm2", "true",
+            "--outdir", str(out_clustered_mg),
+        )
+        self._run_nf(*clustered_args, "-with-trace", "cl_mg_1.tsv")
+        cfg_cm = json.loads((out_clustered_mg / "build/tethys/index/config.json").read_text(encoding="utf-8"))
+        self.assertEqual(cfg_cm["annotation_backend"], "eggnog")
+        self.assertTrue(cfg_cm["annotation_provenance"]["protein_clustering"]["enabled"])
+        mg_src = next(s for s in cfg_cm["annotation_provenance"]["sources"] if s["type"] == "mgnify_preannotated")
+        self.assertEqual(mg_src["species_ids"].get("MGYG000000001"), "MGYG000000001")
+
+        # 5. Editing a nested MGnify file invalidates INGEST_MGNIFY on -resume
+        nested_egg = next(mgnify_dir.rglob("MGYG000000002_eggNOG.tsv*"))
+        nested_egg.write_text(
+            "## emapper-2.1.12\n#query\tseed_ortholog\tKEGG_ko\nMGYG000000002_00001\ts1\tko:K00099\n",
+            encoding="utf-8",
+        )
+        self._run_nf("-resume", *clustered_args, "-with-trace", "cl_mg_2.tsv")
+        trace_mg2 = (self.root / "cl_mg_2.tsv").read_text(encoding="utf-8")
+        self.assertRegex(trace_mg2, r"INGEST_MGNIFY.*COMPLETED")
+        with gzip.open(out_clustered_mg / "build/tethys/annotations.tsv.gz", "rt", encoding="utf-8") as fh:
+            ann_text = fh.read()
+        self.assertIn("MGYG000000002_00001\tK00099", ann_text)
+
+    def test_mgnify_manifest_workflow_collision_guard_and_awsbatch_rejection(self):
+        bundle_dir = self.root / "manifest_bundle"
+        bundle_dir.mkdir()
+        (bundle_dir / "MGYG001.fna").write_text(">c1\nATGAAA\n", encoding="utf-8")
+        (bundle_dir / "MGYG001.ffn").write_text(">MGYG001_1\nATGAAA\n", encoding="utf-8")
+        (bundle_dir / "MGYG001_eggNOG.tsv").write_text("#query\tKEGG_ko\nMGYG001_1\tko:K00001\n", encoding="utf-8")
+        manifest = self.root / "mgnify.csv"
+        manifest.write_text(
+            "genome_id,assembly,eggnog_tsv,gff,ffn,faa\n"
+            "MGYG001,manifest_bundle/MGYG001.fna,manifest_bundle/MGYG001_eggNOG.tsv,,manifest_bundle/MGYG001.ffn,\n",
+            encoding="utf-8",
+        )
+        out_mf = self.root / "res_manifest"
+        mf_args = (
+            "--mode", "build",
+            "--mgnify_manifest", str(manifest),
+            "--full_db_checksum", "true",
+            "--skip_checkm2", "true",
+            "--outdir", str(out_mf),
+        )
+        self._run_nf(*mf_args, "-with-trace", "mf1.tsv")
+        cfg = json.loads((out_mf / "build/tethys/index/config.json").read_text(encoding="utf-8"))
+        self.assertEqual(cfg["annotation_backend"], "eggnog")
+
+        # Same-size, restored-mtime edit to a manifest-referenced eggNOG TSV MUST invalidate INGEST_MGNIFY on -resume
+        egg_member = bundle_dir / "MGYG001_eggNOG.tsv"
+        orig_st = egg_member.stat()
+        new_egg = "#query\tKEGG_ko\nMGYG001_1\tko:K00099\n"
+        self.assertEqual(len(new_egg.encode("utf-8")), orig_st.st_size)
+        egg_member.write_text(new_egg, encoding="utf-8")
+        os.utime(egg_member, ns=(orig_st.st_atime_ns, orig_st.st_mtime_ns))
+        self._run_nf("-resume", *mf_args, "-with-trace", "mf2.tsv")
+        trace_mf2 = (self.root / "mf2.tsv").read_text(encoding="utf-8")
+        self.assertRegex(trace_mf2, r"INGEST_MGNIFY.*COMPLETED")
+        with gzip.open(out_mf / "build/tethys/annotations.tsv.gz", "rt", encoding="utf-8") as fh:
+            ann_mf2 = fh.read()
+        self.assertIn("MGYG001_1\tK00099", ann_mf2)
+        self.assertNotIn("MGYG001_1\tK00001", ann_mf2)
+
+        # Verify docker profile emits :ro mounts for BOTH --mgnify_manifest AND referenced bundle files
+        docker_cfg = self.root / "docker_probe.config"
+        docker_cfg.write_text(
+            f"includeConfig '{REPO / 'conf' / 'docker.config'}'\n"
+            f"params.mgnify_manifest = '{manifest}'\n",
+            encoding="utf-8",
+        )
+        docker_bin = self.root / "bin" / "docker"
+        docker_log = self.root / "docker_args.log"
+        docker_bin.write_text(
+            f"#!{sys.executable}\n"
+            "import sys\n"
+            f"with open({str(docker_log)!r}, 'a', encoding='utf-8') as fh:\n"
+            "    fh.write(' '.join(sys.argv[1:]) + '\\n')\n"
+            "sys.exit(99 if (len(sys.argv) > 1 and sys.argv[1] == 'run') else 0)\n",
+            encoding="utf-8",
+        )
+        docker_bin.chmod(0o755)
+        env_dk = {
+            **os.environ,
+            "PATH": f"{self.root / 'bin'}:{os.environ.get('PATH', '')}",
+            "NXF_OFFLINE": "true",
+            "NXF_DISABLE_CHECK_LATEST": "true",
+        }
+        pw_probe = self.root / "pathway_probe.pkl.gz"
+        pw_probe.write_bytes(b"stub-pathway")
+        subprocess.run(
+            [
+                "nextflow", "run", "main.nf",
+                "-c", str(docker_cfg),
+                "-ansi-log", "false",
+                "--mode", "build",
+                "--mgnify_manifest", str(manifest),
+                "--pathway_db", str(pw_probe),
+                "--skip_checkm2", "true",
+                "--outdir", str(self.root / "res_docker_probe"),
+            ],
+            cwd=self.root,
+            env=env_dk,
+            capture_output=True,
+            text=True,
+            timeout=90,
+        )
+        self.assertTrue(docker_log.is_file(), "Expected mock docker to be invoked for INGEST_MGNIFY")
+        dk_runs = [ln for ln in docker_log.read_text(encoding="utf-8").splitlines() if ln.startswith("run ")]
+        self.assertTrue(dk_runs, f"Expected a 'docker run' call, got: {docker_log.read_text(encoding='utf-8')!r}")
+        dk_cmd = dk_runs[0].replace("'", "")
+        for expected_ro in (manifest.resolve(), (bundle_dir / "MGYG001.fna").resolve(), (bundle_dir / "MGYG001.ffn").resolve(), egg_member.resolve()):
+            self.assertIn(f"{expected_ro}:{expected_ro}:ro", dk_cmd)
+        docker_bin.unlink()
+
+        # Cross-source genome ID collision (same ID in --genomes_dir and --mgnify_manifest) -> must fail
+        dup_mag_dir = self.root / "dup_mags"
+        dup_mag_dir.mkdir()
+        (dup_mag_dir / "MGYG001.fna").write_text(">c1\nATGAAA\n", encoding="utf-8")
+        kofam_stub = self.root / "kofam_stub2"
+        kofam_stub.mkdir()
+        (kofam_stub / ".stub").touch()
+        self._run_nf(
+            "--mode", "build",
+            "--genomes_dir", str(dup_mag_dir),
+            "--mgnify_manifest", str(manifest),
+            "--kofam_db", str(kofam_stub),
+            "--allow_mixed_annotations", "true",
+            "--skip_checkm2", "true",
+            "--outdir", str(self.root / "res_collision"),
+            expected_error="Duplicate genome",
+        )
+
+        # awsbatch rejects --mgnify_dir and --allow_mixed_annotations
+        aws_cfg = self.root / "aws_m2.config"
+        aws_cfg.write_text("profiles { awsbatch { process.executor = 'local' } }\n", encoding="utf-8")
+        env = {
+            **os.environ,
+            "NXF_OFFLINE": "true",
+            "NXF_DISABLE_CHECK_LATEST": "true",
+            "NXF_PLUGINS_DEFAULT": "false",
+            "TETHYS_AWS_QUEUE": "dummy-q",
+            "TETHYS_AWS_JOB_ROLE": "arn:aws:iam::123456789012:role/dummy",
+            "TETHYS_AWS_BUILD_IMAGE": "123456789012.dkr.ecr.us-west-2.amazonaws.com/build@sha256:" + "a" * 64,
+            "TETHYS_AWS_TETHYS_IMAGE": "123456789012.dkr.ecr.us-west-2.amazonaws.com/tethys@sha256:" + "b" * 64,
+        }
+        res = subprocess.run(
+            [
+                "nextflow", "run", "main.nf", "-c", str(aws_cfg), "-profile", "awsbatch",
+                "-ansi-log", "false", "--mode", "build", "--skip_checkm2", "true",
+                "--mgnify_manifest", str(manifest),
+            ],
+            cwd=self.root,
+            env=env,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            timeout=60,
+        )
+        self.assertNotEqual(res.returncode, 0, res.stdout)
+        self.assertIn("not supported on awsbatch", res.stdout.lower())
+
+
+if __name__ == "__main__":
+    unittest.main()

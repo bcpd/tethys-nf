@@ -1,0 +1,45 @@
+tethys-nf
+=========
+
+Third-Party Software Attributions and Data Licensing Notices
+------------------------------------------------------------
+
+1. Leviathan (Apache License 2.0 historical grant)
+   Portions of the core Python indexing, profiling, and merging helper modules
+   and CLI wrappers in `tethys/` and `bin/` (`tethys/index.py`,
+   `tethys/profile_pathway.py`, `tethys/profile_taxonomy.py`, `tethys/utils.py`,
+   `bin/tethys-index.py`, `bin/tethys-merge.py`, `bin/tethys-profile-pathway.py`,
+   `bin/tethys-profile-taxonomy.py`, `bin/tethys-info.py`, `bin/tethys-preprocess.py`)
+   were adapted from `jolespin/leviathan` (Josh L. Espinoza) as distributed under
+   the Apache License, Version 2.0 (commit `ecb9f2c`, July 21, 2025), and have
+   since been modified for Nextflow DSL2 orchestration, EMBL-EBI pathway scoring,
+   input/digest verification, and numerical/empty-result correctness.
+
+   Note: Later revisions of upstream `jolespin/leviathan` adopted a different
+   license. Modifications in `tethys-nf` are derived strictly from the
+   Apache-2.0-licensed July 2025 revision; users should retain this attribution
+   notice in redistributed copies.
+
+2. EMBL-EBI kegg-pathways-completeness (Apache License 2.0)
+   Pathway module graph construction (`GraphsGenerator.recursive_parsing`) and
+   plain-text module KO parsing (`load_modules_kos`) use
+   `EBI-Metagenomics/kegg-pathways-completeness-tool`
+   (`kegg-pathways-completeness==1.4.4`, Copyright 2026 EMBL - European
+   Bioinformatics Institute, licensed under the Apache License, Version 2.0:
+   http://www.apache.org/licenses/LICENSE-2.0).
+
+3. KEGG Database & KOfam Data Rights (Kanehisa Laboratories)
+   Open-source software licenses (Apache-2.0) cover `tethys-nf` and EMBL-EBI
+   tool source code ONLY — they do NOT grant redistribution or commercial
+   rights to Kanehisa Laboratories' KEGG module definitions (`modules_table.tsv`)
+   or KOfam HMM profiles.
+   - End users are responsible for complying with KEGG licensing terms
+     (https://www.kegg.jp/kegg/legal.html) for academic or commercial use.
+   - `tethys-nf` does not redistribute KEGG definitions or KOfam databases in
+     public repository assets, public indexes, or public container images.
+
+4. Other Runtime Bioinformatics Dependencies
+   `tethys-nf` orchestrates third-party tools installed via Bioconda/conda-forge
+   and PyPI, including Pyrodigal, Skani, HMMER, KOfamScan, Salmon, Sylph,
+   Samtools, NetworkX, pandas, xarray, h5netcdf, and pyexeggutor. Each package
+   remains governed by its respective upstream license.

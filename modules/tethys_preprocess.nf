@@ -10,6 +10,7 @@ process TETHYS_PREPROCESS {
   manifest: Path
   annotations: Path
   ffn_files: List<Path>
+  annotation_metadata: Path?
 
   stage:
   stageAs ffn_files, 'cds/*'
@@ -18,6 +19,9 @@ process TETHYS_PREPROCESS {
   preprocess: Path = file('build/tethys/preprocess')
 
   script:
+  def annFormat = annotation_metadata ? 'custom' : 'pykofamsearch'
+  def metaArg = annotation_metadata ? "--annotation_metadata \"${annotation_metadata}\"" : ''
+  def strictArg = (annotation_metadata && (params.annotation_backend == 'eggnog' || params.cluster_proteins || params.mgnify_dir != null || params.mgnify_manifest != null || params.gtdb_syldb != null)) ? '--strict_annotations' : ''
   """
   set -eu
   export PYTHONPATH="${projectDir}:\${PYTHONPATH:-}"
@@ -45,6 +49,8 @@ PY
     -i staged-manifest.tsv \
     -a "${annotations}" \
     -o build/tethys/preprocess \
-    --annotation_format pykofamsearch
+    --annotation_format ${annFormat} \
+    ${metaArg} \
+    ${strictArg}
   """
 }

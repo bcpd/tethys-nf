@@ -1,8 +1,38 @@
-// Copy to conf/local.config and edit paths for your machine
-params.kofam_db   = "/data/db/kofam"     // If unset, pipeline will auto-download to ${projectDir}/databases/kofam
-params.checkm2_db = "/data/db/checkm2"  // If unset, pipeline will auto-download to ${projectDir}/databases/checkm2
-params.pathway_db = null                  // optional
-params.index_dir  = null                  // optional prebuilt Tethys index
-params.skip_checkm2 = false               // set true to skip CHECKM2 step
-params.kofam_cpus  = 2                    // optional: CPUs per KOFAM task (increase/decrease to tune parallelism)
-// params.annotation_backend = 'pykofamsearch' // optional: use only if PyKOfamSearch supports your KOfam DB metadata
+// Copy to conf/local.config and uncomment/edit paths for your local machine or HPC cluster.
+//
+// IMPORTANT:
+// 1. nextflow.config auto-loads conf/local.config from the launch directory whenever it exists.
+//    Keep local paths commented out (or remove conf/local.config) when running -profile awsbatch,
+//    because awsbatch rejects local paths and local config injection (and v1.1 eggNOG/MGnify/GTDB flags).
+// 2. Prefer passing per-run feature flags (like --gtdb_syldb) on the CLI rather than setting them
+//    globally here: setting params.gtdb_syldb globally blocks --mode profile and --mode merge.
+
+// Core local databases (uncomment the ones you use on this machine)
+// params.kofam_db   = "/data/db/kofam"                // Explicit paths are validated read-only; omit to auto-download to ./databases/kofam
+// params.eggnog_db  = "/data/db/eggnog"               // Required when --annotation_backend eggnog (recommended for large catalogs)
+// params.pathway_db = "/data/db/kegg/modules_table.tsv" // EBI plain-text modules_table.tsv (or 'packaged' for kegg-pathways-completeness bundled definitions)
+// params.checkm2_db = "/data/db/checkm2"              // Directory containing CheckM2_database/*.dmnd (only needed if --skip_checkm2 false)
+// params.index_dir  = null                            // Prebuilt build/tethys/index directory for --mode profile
+
+// Recommended defaults for local / HPC runs
+// params.skip_checkm2 = true
+// params.threads      = 8
+// params.kofam_cpus   = 2
+
+// Large-catalog annotation (v1.1.0 — local/HPC/Docker only; trips awsbatch guards if enabled globally)
+// params.annotation_backend      = 'eggnog'           // kofamscan (default) | pykofamsearch | eggnog
+// params.cluster_proteins        = true               // Cluster proteins before annotation and propagate KOs back to all member CDSs
+// params.protein_clustering_mode = 'linclust'         // linclust (default, 90% ID / 80% cov) | exact (lossless normalized AA dedup)
+
+// Read-guided Sylph GTDB pre-filter (v1.1.0 — prefer CLI flags per run)
+// WARNING:
+// - Setting params.gtdb_syldb globally rejects --mode profile and --mode merge.
+// - A bacteria-only bac120_metadata file misses archaeal hits; point to a directory containing
+//   both bac120_metadata* and ar53_metadata* when screening mixed bacterial + archaeal sketches.
+// - Setting params.gtdb_genomes_dir alone still uses local_then_ncbi (online NCBI fallback on misses);
+//   also set params.gtdb_fetch_source = 'local_only' for strictly air-gapped / offline runs.
+// params.gtdb_syldb        = "/data/db/gtdb-r220-c200-dbv1.syldb"
+// params.gtdb_metadata     = "/data/db/gtdb/metadata_dir"
+// params.gtdb_genomes_dir  = "/data/db/gtdb/genomes"
+// params.gtdb_cache_dir    = "/data/cache/gtdb_genomes"
+// params.gtdb_fetch_source = 'local_only'

@@ -73,9 +73,21 @@ def read_ffn_paths(ffn_files_list):
 
 
 def read_cluster_mapping(clusters):
-    member_to_cluster = {}
+    by_filename = {}
+    by_stem = {}
+    ambiguous_stems = set()
     if not clusters or not os.path.exists(clusters):
-        return member_to_cluster
+        return by_filename, by_stem, ambiguous_stems
+
+    def _record(cid, mid):
+        if mid in by_filename and by_filename[mid] != cid:
+            raise ValueError(f"Conflicting cluster IDs for member '{mid}': {by_filename[mid]} vs {cid}")
+        by_filename[mid] = cid
+        stem = genome_id_from_path(mid)
+        if stem in by_stem and by_stem[stem] != cid:
+            ambiguous_stems.add(stem)
+        else:
+            by_stem[stem] = cid
 
     with open(clusters) as handle:
         reader = csv.DictReader(handle, delimiter="\t")
@@ -84,9 +96,8 @@ def read_cluster_mapping(clusters):
                 cid = row.get("cluster_id", "").strip()
                 mid = row.get("member_id", "").strip()
                 if cid and mid:
-                    member_to_cluster[mid] = cid
-                    member_to_cluster[genome_id_from_path(mid)] = cid
-            return member_to_cluster
+                    _record(cid, mid)
+            return by_filename, by_stem, ambiguous_stems
 
     with open(clusters) as handle:
         for line in handle:
@@ -95,10 +106,9 @@ def read_cluster_mapping(clusters):
                 continue
             cid, mid = fields[:2]
             if cid and mid:
-                member_to_cluster[mid] = cid
-                member_to_cluster[genome_id_from_path(mid)] = cid
+                _record(cid, mid)
 
-    return member_to_cluster
+    return by_filename, by_stem, ambiguous_stems
 
 
 def main():
@@ -110,7 +120,8 @@ def main():
     ap.add_argument('-o','--out', required=True, help='Output manifest TSV')
     args = ap.parse_args()
 
-    member_to_cluster = read_cluster_mapping(args.clusters)
+    has_clusters = bool(args.clusters and os.path.exists(args.clusters) and os.path.getsize(args.clusters) > 0)
+    by_filename, by_stem, ambiguous_stems = read_cluster_mapping(args.clusters)
 
     genome_paths = read_genome_paths(args.genomes_list)
     if not genome_paths:
@@ -126,7 +137,13 @@ def main():
             ffn = ffn_by_id.get(id_genome, os.path.join(args.prodigal_dir, f"{id_genome}.ffn"))
             if os.path.exists(ffn):
                 row = [id_genome, asm, ffn]
-                cid = member_to_cluster.get(base) or member_to_cluster.get(id_genome)
+                cid = by_filename.get(base)
+                if cid is None and id_genome not in ambiguous_stems:
+                    cid = by_stem.get(id_genome)
+                if has_clusters and not cid:
+                    raise ValueError(
+                        f"Genome '{base}' (id '{id_genome}') is missing from cluster table '{args.clusters}'"
+                    )
                 if cid:
                     row.append(cid)
                 w.writerow(row)

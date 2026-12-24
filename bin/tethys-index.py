@@ -1,7 +1,6 @@
 #!/usr/bin/env python
 import sys,os, argparse, warnings, subprocess, shutil
 from collections import defaultdict
-from importlib.resources import files as resource_files
 from tqdm import tqdm
 
 __program__ = os.path.split(sys.argv[0])[-1]
@@ -32,12 +31,16 @@ from tethys.index import(
     check_salmon_index,
     run_salmon_indexer,
     run_sylph_genomes_sketcher,
-    run_kegg_pathway_downloader,
+    sha256_file,
+    verify_file_sha256,
 )
-
-DEFAULT_PATHWAY_DATABASE = str(resource_files('kegg_pathway_profiler').joinpath('data/database.pkl.gz'))
-if not os.path.exists(DEFAULT_PATHWAY_DATABASE):
-    DEFAULT_PATHWAY_DATABASE = None
+from tethys.pathway_ebi import (
+    EBI_ENGINE_NAME,
+    MODULES_TABLE_FILENAME,
+    get_ebi_engine_version,
+    resolve_modules_table_path,
+    validate_modules_table,
+)
 
 def main(args=None):
     python_executable = sys.executable
@@ -57,6 +60,7 @@ def main(args=None):
     parser_io.add_argument("-g","--genomes", type=str, help = "path/to/genomes.tsv [id_genome, path/to/genome] (No header)")
     parser_io.add_argument("-d","--index_directory", type=str, required=True, help = "path/to/index_directory/")
     parser_io.add_argument("-u", "--update_with_genomes", action="store_true",  help = "Update databases with genomes for Sylph sketches")
+    parser_io.add_argument("--annotation_metadata", type=str, default=None, help = "Optional annotation_metadata.json whose provenance keys are recorded in config.json")
 
     parser_utility = parser.add_argument_group('Utility arguments')
     parser_utility.add_argument("-p","--n_jobs", type=int, default=1,  help = "Number of threads to use.  Use -1 for all available. [Default: 1]")
@@ -74,9 +78,8 @@ def main(args=None):
     parser_sylph_sketch.add_argument("--sylph_sketch_options", type=str, default="", help="Sylph | More options for `sylph sketch` (e.g. --arg=1 ) [Default: '']")
 
     parser_pathways = parser.add_argument_group('Pathway database arguments')
-    parser_pathways.add_argument("--pathway_database_downloader_executable", type=str, help="KEGG Pathway profiler `build-pathway-database.py` executable. Ignored if --database is provided. [Default: $PATH]")
-    parser_pathways.add_argument("--no_intermediate_files", action="store_true",  help = "Don't write intermediate files when downloading database")
-    parser_pathways.add_argument("--pathway_database", type=str, default=DEFAULT_PATHWAY_DATABASE, help=f"Pathway database formatted as a Python pkl[.gz].  See documentation for details.  If no database is provided, then a database will be generated if KEGG orthologs are provided as features. [Default: {DEFAULT_PATHWAY_DATABASE}]")
+    parser_pathways.add_argument("--pathway_database", type=str, default=None, help="EMBL-EBI plain-text modules_table.tsv (or directory containing it), or 'packaged' to use kegg-pathways-completeness's bundled definitions.")
+    parser_pathways.add_argument("--pathway_database_sha256", type=str, default=None, help="Optional expected 64-hex SHA-256 digest of --pathway_database verified before indexing")
 
     opts = parser.parse_args()
     opts.script_directory  = script_directory
@@ -85,36 +88,36 @@ def main(args=None):
     logger = build_logger("tethys index")
     logger.info(f"Command: {sys.argv}")
 
-    if not opts.no_check:
-        genomes_with_filepaths = set()
-        with open_file_reader(opts.genomes) as f:
-            for line in f:
-                line = line.strip()
-                if line:
-                    id_genome, filepath = line.split("\t")
-                    genomes_with_filepaths.add(id_genome)
-
-        genomes_with_features = set()
-        with open_file_reader(opts.feature_mapping) as f:
-            for line in f:
-                line = line.strip()
-                if line:
-                    fields = line.split("\t")
-                    id_genome = fields[2]
-                    genomes_with_features.add(id_genome)
-        if genomes_with_filepaths == genomes_with_features:
-            logger.info("All genomes in --genomes are in --feature_mapping")
-        else:
-            msg = f"{len(genomes_with_filepaths) - len(genomes_with_features)} genomes in --genomes are missing from --feature_mapping"
-            logger.critical(msg)
-            parser.error(msg)
-
     if opts.update_with_genomes:
         if not opts.genomes:
             parser.error("--genomes is required when --update_with_genomes is specified")
-        check_salmon_index(os.path.join(opts.index_directory, "salmon_index"))
+        check_salmon_index(os.path.join(opts.index_directory, "salmon_index"), logger=logger)
+    else:
         if not opts.fasta or not opts.feature_mapping:
             parser.error("--fasta and --feature_mapping are required when --update_with_genomes is not specified")
+        if not opts.no_check and opts.genomes:
+            genomes_with_filepaths = set()
+            with open_file_reader(opts.genomes) as f:
+                for line in f:
+                    line = line.strip()
+                    if line:
+                        id_genome, filepath = line.split("\t")
+                        genomes_with_filepaths.add(id_genome)
+
+            genomes_with_features = set()
+            with open_file_reader(opts.feature_mapping) as f:
+                for line in f:
+                    line = line.strip()
+                    if line:
+                        fields = line.split("\t")
+                        id_genome = fields[2]
+                        genomes_with_features.add(id_genome)
+            if genomes_with_filepaths == genomes_with_features:
+                logger.info("All genomes in --genomes are in --feature_mapping")
+            else:
+                msg = f"{len(genomes_with_filepaths) - len(genomes_with_features)} genomes in --genomes are missing from --feature_mapping"
+                logger.critical(msg)
+                parser.error(msg)
     
     if opts.n_jobs == -1:
         from multiprocessing import cpu_count 
@@ -135,18 +138,29 @@ def main(args=None):
     if not os.path.exists(opts.sylph_executable):
         raise FileNotFoundError(f"sylph executable doesn't exist: {opts.sylph_executable}")
 
-    if opts.pathway_database:
-        logger.info(f"Database provided: {opts.pathway_database}")
-        if opts.pathway_database_downloader_executable:
-            logger.info(f"Ignoring --pathway_database_downloader_executable {opts.pathway_database_downloader_executable}")
-    else:
-        if not opts.pathway_database_downloader_executable:
-            downloader_in_path = shutil.which("build-pathway-database.py")
-            opts.pathway_database_downloader_executable = downloader_in_path or os.path.join(bin_directory, "build-pathway-database.py")
-        if not os.path.exists(opts.pathway_database_downloader_executable):
-            raise FileNotFoundError(
-                f"KEGG Pathway Profiler's `build-pathway-database.py` executable doesn't exist: {opts.pathway_database_downloader_executable}."
+    resolved_pathway_tsv = None
+    pathway_db_source = None
+    pathway_db_sha256 = None
+    if not opts.update_with_genomes:
+        if not opts.pathway_database:
+            raise ValueError(
+                "Missing --pathway_database: supply a local EBI plain-text modules_table.tsv "
+                "(or directory containing it), or pass '--pathway_database packaged'."
             )
+        resolved_pathway_tsv, pathway_db_source = resolve_modules_table_path(opts.pathway_database)
+        if opts.pathway_database_sha256:
+            pathway_db_sha256 = verify_file_sha256(
+                resolved_pathway_tsv,
+                opts.pathway_database_sha256,
+                label="pathway_database",
+            )
+        else:
+            pathway_db_sha256 = sha256_file(resolved_pathway_tsv)
+        validate_modules_table(resolved_pathway_tsv)
+        logger.info(
+            f"Using {EBI_ENGINE_NAME} ({get_ebi_engine_version()}) modules table "
+            f"[{pathway_db_source}]: {resolved_pathway_tsv} (sha256={pathway_db_sha256})"
+        )
 
     if all([os.path.exists(opts.index_directory), not opts.update_with_genomes]):
         raise FileExistsError(f"--index_directory {opts.index_directory} already exists. Use --update_with_genomes or remove it")
@@ -174,31 +188,33 @@ def main(args=None):
         )
 
         config["contains_pathways"] = False
-        if opts.pathway_database:
-            logger.info("Copying pathway database to index")
-            shutil.copy(opts.pathway_database, os.path.join(opts.index_directory, "database", "pathway_to_data.pkl.gz"), follow_symlinks=True)
+        if resolved_pathway_tsv is not None:
+            logger.info("Copying plain-text EBI pathway modules table to index")
+            shutil.copy(
+                str(resolved_pathway_tsv),
+                os.path.join(opts.index_directory, "database", MODULES_TABLE_FILENAME),
+                follow_symlinks=True,
+            )
             config["contains_pathways"] = True
-        else:
-            if config["feature_type_is_kegg_ortholog"]:
-                logger.info("Running KEGG Pathway downloader")
-                cmd_kegg = run_kegg_pathway_downloader(
-                    logger=logger,
-                    log_directory = os.path.join(opts.index_directory, "logs"),
-                    pathway_database_downloader_executable=opts.pathway_database_downloader_executable,
-                    index_directory=opts.index_directory,
-                    no_intermediate_files=bool(opts.no_intermediate_files),
-                )
-                config["contains_pathways"] = True
-            else:
-                logger.warning("No pathway DB provided and features not KOs; pathway profiling will be limited")
+            config["pathway_db_source"] = pathway_db_source
+            config["pathway_db_sha256"] = pathway_db_sha256
 
         if config["contains_pathways"]:
-            config, pathway_to_data = load_pathway_database_and_check_inputs(
+            config, _module_to_kos = load_pathway_database_and_check_inputs(
                 index_directory=opts.index_directory, 
                 gene_to_data=gene_to_data, 
                 logger=logger, 
                 config=config,
             )
+
+        if opts.annotation_metadata:
+            logger.info(f"Recording annotation provenance from: {opts.annotation_metadata}")
+            annotation_meta = read_json(opts.annotation_metadata)
+            if not isinstance(annotation_meta, dict):
+                raise ValueError("--annotation_metadata must contain a JSON object")
+            for key in ("annotation_backend", "annotation_provenance", "gtdb_prefilter"):
+                if key in annotation_meta:
+                    config[key] = annotation_meta[key]
 
         logger.info("Writing config and database files")
         write_json(config, os.path.join(opts.index_directory,  "config.json"))

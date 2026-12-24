@@ -5,6 +5,26 @@ import gzip
 import os
 
 
+def normalize_profile_sample_id(sample_dir):
+    return sample_dir[len("sample="):] if sample_dir.startswith("sample=") else sample_dir
+
+
+def discover_profile_samples(profiling_directory):
+    samples = {}
+    for directory, _, _ in os.walk(profiling_directory, followlinks=True):
+        if directory == profiling_directory or os.path.basename(directory) != "output":
+            continue
+        raw_sample = os.path.basename(os.path.dirname(directory))
+        sample_id = normalize_profile_sample_id(raw_sample)
+        if sample_id in samples:
+            raise ValueError(
+                f"Duplicate normalized sample ID '{sample_id}' in {profiling_directory}: "
+                f"{samples[sample_id]} and {directory}"
+            )
+        samples[sample_id] = directory
+    return dict(sorted(samples.items()))
+
+
 def find_profile_tables(profiling_directory, filename):
     tables = []
     missing = []
@@ -19,7 +39,10 @@ def find_profile_tables(profiling_directory, filename):
     # A completely absent table group may be optional. A partial group loses sample data.
     if tables and missing:
         raise ValueError(f"Missing {filename} for sample(s): {', '.join(sorted(missing))}")
-    return sorted(tables)
+    return sorted(
+        tables,
+        key=lambda p: (normalize_profile_sample_id(os.path.basename(os.path.dirname(os.path.dirname(p)))), p),
+    )
 
 
 def _parse_feature_set(value):

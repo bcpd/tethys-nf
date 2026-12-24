@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-import sys, os, numpy as np, pandas as pd, xarray as xr
+import sys, os, gzip, shutil, numpy as np, pandas as pd, xarray as xr
 from pathlib import Path
 from tqdm import tqdm
 from collections import OrderedDict
@@ -42,12 +42,40 @@ def check_genome_database(index_directory, logger):
 
 def run_sylph_reads_sketcher(logger, log_directory, sylph_executable, n_jobs, output_directory, forward_reads, reverse_reads, k, minimum_spacing, subsampling_rate, sylph_sketch_options):
     fn = os.path.split(forward_reads)[-1]
-    cmd = RunShellCommand(command=[sylph_executable,'sketch','-t',n_jobs,'-k',k,'-c',subsampling_rate,'--min-spacing',minimum_spacing,'-d',output_directory,'-1',forward_reads,'-2',reverse_reads,'&&','mv',os.path.join(output_directory,f"{fn}.paired.sylsp"), os.path.join(output_directory,'reads.sylsp')], name='sylph_reads_sketcher', validate_input_filepaths=[forward_reads, reverse_reads], validate_output_filepaths=[forward_reads, reverse_reads, os.path.join(output_directory,'reads.sylsp')])
+    cmd_parts = [sylph_executable, 'sketch', '-t', n_jobs, '-k', k, '-c', subsampling_rate, '--min-spacing', minimum_spacing, '-d', output_directory]
+    if sylph_sketch_options and str(sylph_sketch_options).strip():
+        cmd_parts.append(str(sylph_sketch_options).strip())
+    cmd_parts += ['-1', forward_reads, '-2', reverse_reads, '&&', 'mv', os.path.join(output_directory, f"{fn}.paired.sylsp"), os.path.join(output_directory, 'reads.sylsp')]
+    cmd = RunShellCommand(command=cmd_parts, name='sylph_reads_sketcher', validate_input_filepaths=[forward_reads, reverse_reads], validate_output_filepaths=[forward_reads, reverse_reads, os.path.join(output_directory,'reads.sylsp')])
     logger.info(f"[{cmd.name}] running command: {cmd.command}"); cmd.run(); cmd.dump(log_directory); cmd.check_status(); return cmd
 
 def run_sylph_profiler(logger, log_directory, sylph_executable, n_jobs, output_directory, index_directory,  reads, minimum_ani, minimum_number_kmers, minimum_count_correct, sylph_profile_options):
-    cmd = RunShellCommand(command=[sylph_executable,'profile','--estimate-unknown','-t',n_jobs,'--minimum-ani',minimum_ani,'--min-number-kmers',minimum_number_kmers,'--min-count-correct',minimum_count_correct, sylph_profile_options, os.path.join(index_directory,'database','genomes.syldb'), reads, '|', 'gzip', '>', os.path.join(output_directory,'sylph_profile.tsv.gz')], name='sylph_profiler', validate_input_filepaths=[os.path.join(index_directory,'database','genomes.syldb'), reads], validate_output_filepaths=[os.path.join(output_directory,'sylph_profile.tsv.gz')])
-    logger.info(f"[{cmd.name}] running command: {cmd.command}"); cmd.run(); cmd.dump(log_directory); cmd.check_status(); return cmd
+    raw_tsv = os.path.join(output_directory, 'sylph_profile.tsv')
+    gz_tsv = os.path.join(output_directory, 'sylph_profile.tsv.gz')
+    cmd_parts = [
+        sylph_executable, 'profile', '--estimate-unknown',
+        '-t', n_jobs,
+        '--minimum-ani', minimum_ani,
+        '--min-number-kmers', minimum_number_kmers,
+        '--min-count-correct', minimum_count_correct,
+    ]
+    if sylph_profile_options and str(sylph_profile_options).strip():
+        cmd_parts.append(str(sylph_profile_options).strip())
+    cmd_parts += [os.path.join(index_directory, 'database', 'genomes.syldb'), reads, '>', raw_tsv]
+    cmd = RunShellCommand(
+        command=cmd_parts,
+        name='sylph_profiler',
+        validate_input_filepaths=[os.path.join(index_directory, 'database', 'genomes.syldb'), reads],
+        validate_output_filepaths=[raw_tsv],
+    )
+    logger.info(f"[{cmd.name}] running command: {cmd.command}")
+    cmd.run()
+    cmd.dump(log_directory)
+    cmd.check_status()
+    with open(raw_tsv, 'rb') as src, gzip.open(gz_tsv, 'wb') as dst:
+        shutil.copyfileobj(src, dst)
+    os.remove(raw_tsv)
+    return cmd
 
 def merge_taxonomic_profiling_tables_as_pandas(profiling_directory:str, level='genome', data_type:str='taxonomic_abundances', fillna_with_zeros:bool=False, sparse:bool=False):
     choices={"genomes","genome_clusters"};

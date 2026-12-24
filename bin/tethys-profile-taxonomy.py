@@ -17,6 +17,9 @@ from pyexeggutor import (
     RunShellCommand,
 )
 
+from tethys.index import (
+    verify_index_integrity,
+)
 from tethys.profile_taxonomy import(
     check_genome_database,
     check_reads_format,
@@ -43,6 +46,7 @@ def main(args=None):
     parser_io.add_argument("-n", "--name", type=str, required=True, help="Name of sample")
     parser_io.add_argument("-o","--project_directory", type=str, default="tethys_output/profiling/taxonomy", help = "path/to/project_directory")
     parser_io.add_argument("-d","--index_directory", type=str, required=True, help = "path/to/index_directory/")
+    parser_io.add_argument("--index_manifest_sha256", type=str, default=None, help="Optional expected 64-hex SHA-256 digest of index/md5hashes.json verified before loading pickles")
     parser_io.add_argument("-f","--output_format", type=str, choices={"tsv", "parquet"}, default="parquet", help = "Output format [Default: parquet]")
 
     parser_utility = parser.add_argument_group('Utility arguments')
@@ -130,6 +134,11 @@ def main(args=None):
         index_directory=opts.index_directory, 
         logger=logger,
     )
+    verify_index_integrity(
+        opts.index_directory,
+        ["database/genome_to_data.pkl.gz"],
+        expected_manifest_sha256=opts.index_manifest_sha256,
+    )
 
     output_directory = os.path.join(opts.project_directory, opts.name)
     os.makedirs(output_directory, exist_ok=True)
@@ -186,67 +195,67 @@ def main(args=None):
         genome_to_genomecluster[id_genome] = data.get("id_genome_cluster")
     del genome_to_data
        
-    genome_abundance_filepath = os.path.join(output_directory, "output", f"taxonomic_abundance.genomes.{opts.output_format}")
-    if opts.output_format != "parquet":
-        genome_abundance_filepath += ".gz"
+    sylph_profile_path = os.path.join(output_directory, "output", "sylph_profile.tsv.gz")
+    try:
+        df_sylph = pd.read_csv(sylph_profile_path, sep="\t", index_col=0)
+    except pd.errors.EmptyDataError:
+        logger.warning(f"Sylph profile is empty (no header/rows): {sylph_profile_path}")
+        df_sylph = pd.DataFrame(columns=["Genome_file", "Taxonomic_abundance", "Sequence_abundance"])
 
-    logger.info(f"Reformatting taxonomic abundance: {genome_abundance_filepath}")
-    df_sylph = pd.read_csv(os.path.join(output_directory, "output", "sylph_profile.tsv.gz"), sep="\t", index_col=0)
-    genome_to_abundance = df_sylph.reset_index().set_index("Genome_file")["Taxonomic_abundance"]
-    genome_to_abundance.index = genome_to_abundance.index.map(lambda filepath:genomefilepath_to_genomeid[filepath])
-    genome_to_abundance.index.name = "id_genome"
-    genome_to_abundance = genome_to_abundance.to_frame("abundance")
-    if opts.output_format == "parquet":
-        genome_to_abundance.to_parquet(genome_abundance_filepath, index=True)
-    else:
-        genome_to_abundance.to_csv(genome_abundance_filepath, sep="\t")
-    
-    if any(v is not None for v in genome_to_genomecluster.values()):
-        genomecluster_abundance_filepath = os.path.join(output_directory, "output", f"taxonomic_abundance.genome_clusters.{opts.output_format}")
-        if opts.output_format != "parquet":
-            genomecluster_abundance_filepath += ".gz"
-        logger.info(f"Aggregating taxonomic abundance for genome clusters: {genomecluster_abundance_filepath}")
-        genomecluster_to_abundance = genome_to_abundance["abundance"].groupby(genome_to_genomecluster).sum()
-        genomecluster_to_abundance.index.name = "id_genome_cluster"
-        genomecluster_to_abundance = genomecluster_to_abundance.to_frame("abundance")
-        if opts.output_format == "parquet":
-            genomecluster_to_abundance.to_parquet(genomecluster_abundance_filepath, index=True)
+    has_clusters = any(v is not None for v in genome_to_genomecluster.values())
+
+    def _build_abundance_tables(column_name: str):
+        if df_sylph.empty:
+            df_g = pd.DataFrame(
+                {"abundance": pd.Series(dtype=float)},
+                index=pd.Index([], name="id_genome", dtype=object),
+            )
+            df_c = pd.DataFrame(
+                {"abundance": pd.Series(dtype=float)},
+                index=pd.Index([], name="id_genome_cluster", dtype=object),
+            )
+            return df_g, df_c
+        s_g = df_sylph.reset_index().set_index("Genome_file")[column_name]
+        s_g.index = s_g.index.map(lambda filepath: genomefilepath_to_genomeid[filepath])
+        s_g.index.name = "id_genome"
+        df_g = s_g.to_frame("abundance")
+        if has_clusters:
+            s_c = df_g["abundance"].groupby(genome_to_genomecluster).sum()
+            s_c.index.name = "id_genome_cluster"
+            df_c = s_c.to_frame("abundance")
         else:
-            genomecluster_to_abundance.to_csv(genomecluster_abundance_filepath, sep="\t")
+            df_c = None
+        return df_g, df_c
 
-    genome_abundance_filepath = os.path.join(output_directory, "output", f"sequence_abundance.genomes.{opts.output_format}")
-    if opts.output_format != "parquet":
-        genome_abundance_filepath += ".gz"
-
-    logger.info(f"Reformatting sequence abundance: {genome_abundance_filepath}")
-    df_sylph = pd.read_csv(os.path.join(output_directory, "output", "sylph_profile.tsv.gz"), sep="\t", index_col=0)
-    genome_to_abundance = df_sylph.reset_index().set_index("Genome_file")["Sequence_abundance"]
-    genome_to_abundance.index = genome_to_abundance.index.map(lambda filepath:genomefilepath_to_genomeid[filepath])
-    genome_to_abundance.index.name = "id_genome"
-    genome_to_abundance = genome_to_abundance.to_frame("abundance")
-    if opts.output_format == "parquet":
-        genome_to_abundance.to_parquet(genome_abundance_filepath, index=True)
-    else:
-        genome_to_abundance.to_csv(genome_abundance_filepath, sep="\t")
-    
-    if any(v is not None for v in genome_to_genomecluster.values()):
-        genomecluster_abundance_filepath = os.path.join(output_directory, "output", f"sequence_abundance.genome_clusters.{opts.output_format}")
+    for metric_prefix, sylph_col, label in (
+        ("taxonomic_abundance", "Taxonomic_abundance", "taxonomic abundance"),
+        ("sequence_abundance", "Sequence_abundance", "sequence abundance"),
+    ):
+        genome_abundance_filepath = os.path.join(output_directory, "output", f"{metric_prefix}.genomes.{opts.output_format}")
         if opts.output_format != "parquet":
-            genomecluster_abundance_filepath += ".gz"
-        logger.info(f"Aggregating sequence abundance for genome clusters: {genomecluster_abundance_filepath}")
-        genomecluster_to_abundance = genome_to_abundance["abundance"].groupby(genome_to_genomecluster).sum()
-        genomecluster_to_abundance.index.name = "id_genome_cluster"
-        genomecluster_to_abundance = genomecluster_to_abundance.to_frame("abundance")
+            genome_abundance_filepath += ".gz"
+        logger.info(f"Reformatting {label}: {genome_abundance_filepath}")
+        genome_to_abundance, genomecluster_to_abundance = _build_abundance_tables(sylph_col)
         if opts.output_format == "parquet":
-            genomecluster_to_abundance.to_parquet(genomecluster_abundance_filepath, index=True)
+            genome_to_abundance.to_parquet(genome_abundance_filepath, index=True)
         else:
-            genomecluster_to_abundance.to_csv(genomecluster_abundance_filepath, sep="\t")
+            genome_to_abundance.to_csv(genome_abundance_filepath, sep="\t")
+
+        if has_clusters:
+            genomecluster_abundance_filepath = os.path.join(output_directory, "output", f"{metric_prefix}.genome_clusters.{opts.output_format}")
+            if opts.output_format != "parquet":
+                genomecluster_abundance_filepath += ".gz"
+            logger.info(f"Aggregating {label} for genome clusters: {genomecluster_abundance_filepath}")
+            if opts.output_format == "parquet":
+                genomecluster_to_abundance.to_parquet(genomecluster_abundance_filepath, index=True)
+            else:
+                genomecluster_to_abundance.to_csv(genomecluster_abundance_filepath, sep="\t")
 
     logger.info(f"Completed taxonomic profiling: {opts.name}")
     for filepath in glob.glob(os.path.join(output_directory, "output","*")):
         filesize = get_file_size(filepath, format=True)
         logger.info(f"Output: {filepath} ({filesize})")
-    logger.info(f"Completed running tethys-profile-pathway for {opts.name}: {opts.project_directory}")
+    logger.info(f"Completed running tethys-profile-taxonomy for {opts.name}: {opts.project_directory}")
 
 if __name__ == "__main__":
     main()

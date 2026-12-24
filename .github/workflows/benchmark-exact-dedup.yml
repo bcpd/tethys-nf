@@ -1,0 +1,102 @@
+name: Exact-Dedup Benchmark
+
+on:
+  workflow_dispatch:
+    inputs:
+      num_genomes:
+        description: 'Number of conspecific genomes in redundant catalog'
+        required: false
+        default: '16'
+        type: string
+      pairs:
+        description: 'Number of alternating fresh cold pairs (unclustered vs exact)'
+        required: false
+        default: '3'
+        type: string
+      threads:
+        description: 'Nextflow --threads'
+        required: false
+        default: '4'
+        type: string
+      kofam_cpus:
+        description: 'Nextflow --kofam_cpus'
+        required: false
+        default: '2'
+        type: string
+
+jobs:
+  exact-protein-dedup-benchmark:
+    name: Exact-Protein-Dedup Benchmark (Linux x86_64)
+    runs-on: ubuntu-latest
+    env:
+      NXF_VER: '26.04.4'
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - uses: mamba-org/setup-micromamba@v2
+        with:
+          micromamba-version: '1.5.10-0'
+          cache-downloads: true
+
+      - name: Install Nextflow
+        run: |
+          curl -fsSL https://get.nextflow.io -o /tmp/nextflow
+          chmod +x /tmp/nextflow
+          sudo mv /tmp/nextflow /usr/local/bin/nextflow
+          nextflow -version
+
+      - name: Create Micromamba environments
+        shell: bash -el {0}
+        run: |
+          micromamba create -y -n tethys-build -f envs/build.yml
+          micromamba create -y -n tethys-runtime -f envs/tethys.yml
+
+      - name: Generate redundant conspecific catalog and 500-profile HMMER3 KOfam DB
+        shell: bash -el {0}
+        run: |
+          micromamba run -n tethys-build python benchmarks/smoke/build_smoke_fixture.py \
+            --outdir /tmp/tethys-bench-fixture \
+            --num_genomes "${{ inputs.num_genomes }}" \
+            --num_orfs 40 \
+            --num_samples 2 \
+            --pairs_per_genome 2000 \
+            --total_profiles 500
+
+      - name: Run alternating paired exact-protein-deduplication benchmark
+        shell: bash -el {0}
+        run: |
+          cat > /tmp/ci-bench-resources.config <<'EOF'
+          executor {
+            cpus   = 4
+            memory = '12 GB'
+          }
+          process {
+            resourceLimits = [ cpus: 4, memory: 12.GB ]
+          }
+          EOF
+          micromamba run -n tethys-runtime python benchmarks/exact_dedup/run_benchmark.py \
+            --work_root /tmp/tethys-bench-out \
+            --genomes_dir /tmp/tethys-bench-fixture/genomes \
+            --samplesheet /tmp/tethys-bench-fixture/samplesheet.csv \
+            --kofam_db /tmp/tethys-bench-fixture/kofam_db \
+            --pathway_db packaged \
+            --profile conda,linux \
+            --extra_config /tmp/ci-bench-resources.config \
+            --pairs "${{ inputs.pairs }}" \
+            --threads "${{ inputs.threads }}" \
+            --kofam_cpus "${{ inputs.kofam_cpus }}"
+          cat /tmp/tethys-bench-out/benchmark_report.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload benchmark report artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: exact-dedup-benchmark-report
+          path: |
+            /tmp/tethys-bench-out/benchmark_report.md
+            /tmp/tethys-bench-out/benchmark_report.json

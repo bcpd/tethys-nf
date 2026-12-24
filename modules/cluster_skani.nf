@@ -33,28 +33,48 @@ process CLUSTER_SKANI {
   mkdir -p ${outdir}
 
   python <<'PY'
+import os
 from pathlib import Path
 
 inputs = []
 for entry in Path('.').iterdir():
     if entry.is_file() and entry.suffix.lower() in {'.fna', '.fa', '.fasta'}:
-        inputs.append(entry.resolve())
+        inputs.append((entry.name, os.path.abspath(entry)))
 
-inputs.sort()
+inputs.sort(key=lambda item: item[0])
+if not inputs:
+    raise ValueError('CLUSTER_SKANI found no staged FASTA files')
 
-with open('${flist}', 'w') as fh:
-    for path in inputs:
-        fh.write(f"{path}\\n")
+with open('${flist}', 'w', encoding='utf-8') as fh:
+    for name, _ in inputs:
+        fh.write(f"{name}\\n")
 
-with open('${ids}', 'w') as fh:
-    for path in inputs:
-        fh.write(f"{path.name}\\t{path}\\n")
+with open('${ids}', 'w', encoding='utf-8') as fh:
+    for name, abs_path in inputs:
+        fh.write(f"{name}\\t{abs_path}\\n")
 PY
 
-  skani triangle --sparse -t ${t} -o skani_output.tsv -l ${flist} \
-    --min-af ${min_af} -s ${s} -c ${c} -m ${m} --ci \
-    || { echo "[CLUSTER_SKANI] skani produced no sketches; continuing with empty edge list" >&2; \
-         printf "q\ts\tani\taf\trest\n" > skani_output.tsv; }
+  genome_count=\$(wc -l < "${flist}" | tr -d '[:space:]')
+  if [ "\$genome_count" -le 1 ]; then
+    printf "Ref_file\\tQuery_file\\tANI\\tAlign_fraction_ref\\tAlign_fraction_query\\n" > skani_output.tsv
+  else
+    skani triangle --sparse -t ${t} -o skani_output.tsv -l ${flist} \
+      --min-af ${min_af} -s ${s} -c ${c} -m ${m} --ci
+    test -f skani_output.tsv
+  fi
+
+  if [ -s skani_output.tsv ]; then
+    python - skani_output.tsv <<'PY'
+import sys
+with open(sys.argv[1], 'r', encoding='utf-8') as fh:
+    header = fh.readline().rstrip('\\r\\n').split('\\t')
+if len(header) < 5 or header[:5] not in (
+    ['Ref_file', 'Query_file', 'ANI', 'Align_fraction_ref', 'Align_fraction_query'],
+    ['q', 'r', 'ani', 'af_q', 'af_r'],
+):
+    raise ValueError(f'Unexpected skani_output.tsv header (expected 5 columns): {header[:5]!r}')
+PY
+  fi
 
   python "${projectDir}/bin/edgelist_to_clusters.py" --basename -t 95 -a 50 --af_mode relaxed \
       --cluster_prefix ${prefix} \
