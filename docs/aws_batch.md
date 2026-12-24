@@ -8,8 +8,6 @@ This guide walks through running `tethys-nf` on AWS in five steps:
 4. Launching (or resuming) the pipeline from your local computer
 5. Stopping jobs and verifying 0 servers remain running when finished
 
-For technical design details and validation records, see [`docs/aws_migration/02_aws_batch_spec.md`](aws_migration/02_aws_batch_spec.md), [`05_validation_report.md`](aws_migration/05_validation_report.md), and [`06_cost_ledger.md`](aws_migration/06_cost_ledger.md).
-
 ---
 
 ## Before You Start
