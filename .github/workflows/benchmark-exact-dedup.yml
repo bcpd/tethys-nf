@@ -45,9 +45,9 @@ jobs:
 
       - name: Install Nextflow
         run: |
-          curl -fsSL https://get.nextflow.io -o install-nextflow.sh
-          bash install-nextflow.sh
-          sudo mv nextflow /usr/local/bin/nextflow
+          curl -fsSL https://get.nextflow.io -o /tmp/nextflow
+          chmod +x /tmp/nextflow
+          sudo mv /tmp/nextflow /usr/local/bin/nextflow
           nextflow -version
 
       - name: Create Micromamba environments
