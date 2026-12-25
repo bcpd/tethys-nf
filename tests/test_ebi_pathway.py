@@ -268,6 +268,7 @@ class TestEbiProfileEndToEnd(unittest.TestCase):
             manifest["database/modules_table.tsv"] = _md5_file(dst_tsv)
 
         (idx_dir / "config.json").write_text(json.dumps(config, indent=2), encoding="utf-8")
+        manifest["config.json"] = _md5_file(idx_dir / "config.json")
         (idx_dir / "md5hashes.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
         return idx_dir
 

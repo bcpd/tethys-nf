@@ -216,6 +216,28 @@ class MergeIntegrityTests(unittest.TestCase):
             with xr.open_dataset(out / "taxonomic_abundance.genomes.nc", engine="h5netcdf") as ds:
                 self.assertEqual(ds.samples.values.tolist(), ["A", "B"])
 
+    def test_merge_strict_provenance_rejects_short_index_id_and_missing_policy(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            idx, idx_sha = self._make_index(tmp)
+            out = tmp / "artifacts"
+
+            # 1) Short arbitrary index_id must fail under --require_provenance
+            bad_prov_id = {"index_id": "short-id", "detection_policy": "legacy_gt_zero"}
+            _write_sample_tables(tmp, "tax", "A", ko="K00001", value=2.0, provenance=bad_prov_id)
+            _write_sample_tables(tmp, "func", "A", ko="K00001", value=2.0, provenance=bad_prov_id)
+            res1 = self._run_merge(tmp / "tax", tmp / "func", out, idx, extra=["--require_provenance"])
+            self.assertNotEqual(res1.returncode, 0, res1.stdout)
+            self.assertIn("64-hex SHA-256", res1.stdout)
+
+            # 2) Valid 64-hex index_sha256 without detection_policy must fail under --require_provenance
+            bad_prov_pol = {"index_sha256": idx_sha}
+            _write_sample_tables(tmp / "c2", "tax", "A", ko="K00001", value=2.0, provenance=bad_prov_pol)
+            _write_sample_tables(tmp / "c2", "func", "A", ko="K00001", value=2.0, provenance=bad_prov_pol)
+            res2 = self._run_merge(tmp / "c2" / "tax", tmp / "c2" / "func", out, idx, extra=["--require_provenance"])
+            self.assertNotEqual(res2.returncode, 0, res2.stdout)
+            self.assertIn("detection_policy", res2.stdout)
+
 
 class ExecutableInputAndPathwayPreflightTests(unittest.TestCase):
     def test_no_eval_calls_in_tethys_or_bin(self):
@@ -290,6 +312,115 @@ class ExecutableInputAndPathwayPreflightTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     verify_index_integrity(tmp, ["database/pathway_to_data.pkl.gz"])
                 mocked_load.assert_not_called()
+
+    def test_canonical_manifest_survives_relocation_and_catches_missing_or_tampered_entries(self):
+        from tethys.index import build_index_md5_manifest, verify_index_integrity
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            orig = tmp / "build" / "tethys" / "index"
+            (orig / "database").mkdir(parents=True)
+            (orig / "config.json").write_text('{"contains_pathways": false}', encoding="utf-8")
+            (orig / "database" / "gene_to_data.pkl.gz").write_bytes(b"gene-bytes")
+            (orig / "database" / "genome_to_data.pkl.gz").write_bytes(b"genome-bytes")
+
+            manifest = build_index_md5_manifest(orig)
+            self.assertNotIn("md5hashes.json", manifest)
+            self.assertIn("config.json", manifest)
+            self.assertIn("database/gene_to_data.pkl.gz", manifest)
+            self.assertTrue(all(not k.startswith("/") and not k.startswith("build/") for k in manifest))
+            (orig / "md5hashes.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+            manifest_sha = _sha256_bytes((orig / "md5hashes.json").read_bytes())
+
+            # Relocate index directory to a completely different path
+            relocated = tmp / "moved_elsewhere" / "idx_copy"
+            shutil.copytree(orig, relocated)
+            verify_index_integrity(
+                relocated,
+                ["config.json", "database/gene_to_data.pkl.gz", "database/genome_to_data.pkl.gz"],
+                expected_manifest_sha256=manifest_sha,
+            )
+
+            # Missing required digest entry fails even without expected_manifest_sha256
+            partial = {k: v for k, v in manifest.items() if k != "database/gene_to_data.pkl.gz"}
+            (relocated / "md5hashes.json").write_text(json.dumps(partial), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "missing required digest entry"):
+                verify_index_integrity(relocated, ["database/gene_to_data.pkl.gz"])
+
+            # Legacy prefixed manifest normalizes cleanly AND still catches tampering
+            legacy_prefixed = {f"build/tethys/index/{k}": v for k, v in manifest.items()}
+            (relocated / "md5hashes.json").write_text(json.dumps(legacy_prefixed), encoding="utf-8")
+            verify_index_integrity(relocated, ["config.json", "database/gene_to_data.pkl.gz"])
+            (relocated / "database" / "gene_to_data.pkl.gz").write_bytes(b"CORRUPTED")
+            with self.assertRaisesRegex(ValueError, "MD5 mismatch"):
+                verify_index_integrity(relocated, ["database/gene_to_data.pkl.gz"])
+
+    @unittest.skipUnless(all(find_spec(dep) for dep in ("pyexeggutor", "kegg_pathways_completeness")), "Index CLI deps required")
+    def test_update_with_genomes_verifies_existing_index_and_rolls_back_on_sylph_failure(self):
+        from tethys.index import build_index_md5_manifest
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            idx = tmp / "idx"
+            (idx / "database").mkdir(parents=True)
+            (idx / "logs").mkdir(parents=True)
+            (idx / "tmp").mkdir(parents=True)
+            salmon_dir = idx / "salmon_index"
+            salmon_dir.mkdir(parents=True)
+            for fn in [
+                "seq.bin", "info.json", "pre_indexing.log", "ref_indexing.log",
+                "ctable.bin", "refAccumLengths.bin", "mphf.bin", "versionInfo.json",
+                "duplicate_clusters.tsv", "ctg_offsets.bin", "reflengths.bin",
+                "pos.bin", "refseq.bin", "complete_ref_lens.bin", "rank.bin",
+            ]:
+                (salmon_dir / fn).write_bytes(b"x")
+            with gzip.open(idx / "database" / "gene_to_data.pkl.gz", "wb") as fh:
+                pickle.dump({"g1": {"features": {"K00036"}, "id_genome": "G1", "id_genome_cluster": None}}, fh)
+            with gzip.open(idx / "database" / "genome_to_data.pkl.gz", "wb") as fh:
+                pickle.dump({"G1": {"id_genome_cluster": None}}, fh)
+            orig_cfg = json.dumps({"contains_genome_filepaths": False})
+            (idx / "config.json").write_text(orig_cfg, encoding="utf-8")
+            (idx / "md5hashes.json").write_text(json.dumps(build_index_md5_manifest(idx)), encoding="utf-8")
+
+            g_fna = tmp / "G1.fna"
+            g_fna.write_text(">c1\nATGAAA\n", encoding="utf-8")
+            genomes_tsv = tmp / "genomes.tsv"
+            genomes_tsv.write_text(f"G1\t{g_fna}\n", encoding="utf-8")
+            fake_salmon = tmp / "fake_salmon"
+            fake_salmon.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            fake_salmon.chmod(0o755)
+            failing_sylph = tmp / "failing_sylph"
+            failing_sylph.write_text("#!/bin/sh\necho 'sylph boom' >&2\nexit 13\n", encoding="utf-8")
+            failing_sylph.chmod(0o755)
+
+            # 1) Failing sylph must NOT overwrite existing config.json
+            res_fail = subprocess.run(
+                [
+                    sys.executable, str(REPO / "bin" / "tethys-index.py"),
+                    "--update_with_genomes", "-g", str(genomes_tsv), "-d", str(idx),
+                    "--salmon_executable", str(fake_salmon),
+                    "--sylph_executable", str(failing_sylph),
+                ],
+                env={**os.environ, "PYTHONPATH": str(REPO)},
+                text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=30,
+            )
+            self.assertNotEqual(res_fail.returncode, 0, res_fail.stdout)
+            self.assertEqual((idx / "config.json").read_text(encoding="utf-8"), orig_cfg)
+
+            # 2) Tampered genome_to_data.pkl.gz fails upfront integrity check before loading
+            (idx / "database" / "genome_to_data.pkl.gz").write_bytes(b"TAMPERED")
+            res_tamper = subprocess.run(
+                [
+                    sys.executable, str(REPO / "bin" / "tethys-index.py"),
+                    "--update_with_genomes", "-g", str(genomes_tsv), "-d", str(idx),
+                    "--salmon_executable", str(fake_salmon),
+                    "--sylph_executable", str(failing_sylph),
+                ],
+                env={**os.environ, "PYTHONPATH": str(REPO)},
+                text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=30,
+            )
+            self.assertNotEqual(res_tamper.returncode, 0, res_tamper.stdout)
+            self.assertIn("MD5 mismatch", res_tamper.stdout)
 
     @unittest.skipUnless(all(find_spec(dep) for dep in ("pyexeggutor", "kegg_pathways_completeness")), "Index CLI deps required")
     def test_standalone_tethys_index_rejects_missing_or_bad_sha_pathway_db(self):

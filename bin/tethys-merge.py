@@ -1,6 +1,7 @@
 #!/usr/bin/env python
 import sys
 import os
+import re
 import argparse
 import hashlib
 import json
@@ -29,6 +30,9 @@ from tethys.utils import (
 )
 
 __program__ = os.path.split(sys.argv[0])[-1]
+
+
+_SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 
 
 def _sha256_file(filepath):
@@ -112,13 +116,25 @@ def validate_merge_inputs(
             if prov is None:
                 missing_provenance.append(f"{branch_name}:{sample_id}")
             else:
-                index_id = prov.get("index_sha256") or prov.get("index_id")
+                raw_sha = prov.get("index_sha256")
+                raw_id = prov.get("index_id")
+                index_id = raw_sha if (isinstance(raw_sha, str) and raw_sha.strip()) else raw_id
                 if not isinstance(index_id, str) or not index_id.strip():
                     raise ValueError(
                         f"Malformed provenance at {prov_path}: missing non-empty 'index_sha256' or 'index_id'"
                     )
+                index_id = index_id.strip()
+                if require_provenance and not _SHA256_HEX_RE.fullmatch(index_id):
+                    raise ValueError(
+                        f"Strict provenance at {prov_path} requires a 64-hex SHA-256 'index_sha256', got {index_id!r}"
+                    )
                 policy = prov.get("detection_policy")
-                provenance_entries.append((branch_name, sample_id, index_id.strip(), policy, prov_path))
+                if require_provenance and (not isinstance(policy, str) or not policy.strip()):
+                    raise ValueError(
+                        f"Strict provenance at {prov_path} requires a non-empty 'detection_policy'"
+                    )
+                norm_policy = policy.strip() if isinstance(policy, str) and policy.strip() else None
+                provenance_entries.append((branch_name, sample_id, index_id.lower(), norm_policy, prov_path))
 
     if require_provenance and missing_provenance:
         raise ValueError(

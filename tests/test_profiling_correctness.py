@@ -295,6 +295,7 @@ class TestEmptyResultHandling(unittest.TestCase):
                 "database/modules_table.tsv": _md5_file(dst_tsv),
             }
             (idx / "config.json").write_text(json.dumps(config), encoding="utf-8")
+            manifest["config.json"] = _md5_file(idx / "config.json")
             (idx / "md5hashes.json").write_text(json.dumps(manifest), encoding="utf-8")
 
             r1 = tmp / "s_R1.fastq"
@@ -359,7 +360,10 @@ class TestEmptyResultHandling(unittest.TestCase):
                 pickle.dump(genome_to_data, fh)
             (idx / "config.json").write_text(json.dumps({"contains_genome_cluster_mapping": True}), encoding="utf-8")
             (idx / "md5hashes.json").write_text(
-                json.dumps({"database/genome_to_data.pkl.gz": _md5_file(idx / "database" / "genome_to_data.pkl.gz")}),
+                json.dumps({
+                    "config.json": _md5_file(idx / "config.json"),
+                    "database/genome_to_data.pkl.gz": _md5_file(idx / "database" / "genome_to_data.pkl.gz"),
+                }),
                 encoding="utf-8",
             )
             sketch = tmp / "reads.sylsp"
@@ -568,6 +572,7 @@ class TestCliAndSubprocessSafety(unittest.TestCase):
                 "database/modules_table.tsv": _md5_file(dst_tsv),
             }
             (idx / "config.json").write_text(json.dumps(config), encoding="utf-8")
+            manifest["config.json"] = _md5_file(idx / "config.json")
             (idx / "md5hashes.json").write_text(json.dumps(manifest), encoding="utf-8")
 
             r1 = tmp / "s_R1.fastq"

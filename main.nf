@@ -581,19 +581,49 @@ def validateAnnotationParams(runMode, cloud) {
     if( !(parsedManifest instanceof Map) ) {
       throw new IllegalArgumentException("Malformed index md5hashes.json (expected JSON object): ${md5Manifest}")
     }
-    parsedManifest.each { rel, expectedMd5 ->
-      def relStr = rel.toString()
-      if( relStr.startsWith('database/') && relStr.endsWith('.pkl.gz') ) {
-        def pklTarget = idxRoot.resolve(relStr)
-        if( !pklTarget.isFile() ) {
-          throw new IllegalArgumentException("Missing index pickle listed in md5hashes.json: ${pklTarget}")
+    def normalizedManifest = [:]
+    def knownRoots = ['database/', 'salmon_index/', 'logs/', 'tmp/']
+    parsedManifest.each { rawRel, expectedMd5 ->
+      def key = rawRel.toString().replace('\\', '/').replaceFirst('^\\./', '')
+      def canonical = key
+      if( key != 'config.json' && !knownRoots.any { key.startsWith(it) } ) {
+        if( key.endsWith('/config.json') ) {
+          canonical = 'config.json'
+        } else {
+          def matchedPrefix = knownRoots.find { prefix -> key.lastIndexOf("/${prefix}") != -1 }
+          if( matchedPrefix != null ) {
+            canonical = key.substring(key.lastIndexOf("/${matchedPrefix}") + 1)
+          }
         }
-        def actualMd5 = md5FileHex(pklTarget)
-        if( actualMd5 != expectedMd5.toString().trim().toLowerCase() ) {
-          throw new IllegalArgumentException(
-            "MD5 mismatch for index artifact '${relStr}' (${pklTarget}): expected ${expectedMd5}, got ${actualMd5}"
-          )
-        }
+      }
+      def normMd5 = expectedMd5.toString().trim().toLowerCase()
+      if( normalizedManifest.containsKey(canonical) && normalizedManifest[canonical] != normMd5 ) {
+        throw new IllegalArgumentException("Conflicting manifest entries for '${canonical}' in ${md5Manifest}")
+      }
+      normalizedManifest[canonical] = normMd5
+    }
+    def requiredArtifacts = ['config.json', 'database/gene_to_data.pkl.gz', 'database/genome_to_data.pkl.gz']
+    def cfgPath = idxRoot.resolve('config.json')
+    if( cfgPath.isFile() ) {
+      def idxCfg = new groovy.json.JsonSlurper().parse(cfgPath.toFile())
+      if( idxCfg instanceof Map && idxCfg.contains_pathways == true ) {
+        requiredArtifacts.add('database/modules_table.tsv')
+      }
+    }
+    requiredArtifacts.each { relStr ->
+      if( !normalizedManifest.containsKey(relStr) ) {
+        throw new IllegalArgumentException("Index md5hashes.json (${md5Manifest}) is missing required digest entry for '${relStr}'")
+      }
+      def targetFile = idxRoot.resolve(relStr)
+      if( !targetFile.isFile() ) {
+        throw new IllegalArgumentException("Missing required index artifact listed in md5hashes.json: ${targetFile}")
+      }
+      def actualMd5 = md5FileHex(targetFile)
+      def expectedMd5 = normalizedManifest[relStr]
+      if( actualMd5 != expectedMd5 ) {
+        throw new IllegalArgumentException(
+          "MD5 mismatch for index artifact '${relStr}' (${targetFile}): expected ${expectedMd5}, got ${actualMd5}"
+        )
       }
     }
   }

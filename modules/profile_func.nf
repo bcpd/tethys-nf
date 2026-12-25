@@ -35,6 +35,8 @@ process PROFILE_FUNC {
   def includeMappings = cloud ? true : (params.salmon_include_mappings == true)
   def alignFmt = cloud ? 'sam' : (params.salmon_alignment_format ?: 'sam').toString()
   def mappingArgs = includeMappings ? "--salmon_include_mappings --alignment_format ${shellQuote(alignFmt)}" : ''
+  def manifestShaArg = (!cloud && params.index_manifest_sha256 != null) ? "--index_manifest_sha256 ${shellQuote(params.index_manifest_sha256.toString().trim())}" : ''
+  def provArg = !cloud ? '--write_provenance' : ''
   def publishMappingCmd = (!cloud && includeMappings) ? "mv profiling/sample/intermediate/mapped.${alignFmt} \"\$outdir/\$sample/output/\"" : ''
   """
   set -euo pipefail
@@ -45,7 +47,7 @@ process PROFILE_FUNC {
   python ${shellQuote("${projectDir}/bin/tethys-profile-pathway.py")} \
     -1 ${shellQuote(stagedFastq1)} -2 ${shellQuote(stagedFastq2)} -n sample \
     -d ${shellQuote(index_dir)} -p ${shellQuote(task.cpus)} \
-    ${mappingArgs} \
+    ${mappingArgs} ${manifestShaArg} ${provArg} \
     -o profiling
 
   mv profiling/sample/output "\$outdir/\$sample/"

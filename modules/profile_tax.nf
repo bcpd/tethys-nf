@@ -31,6 +31,9 @@ process PROFILE_TAX {
   def outdir = "profile/tax"
   def stagedFastq1 = 'reads_1.fastq.gz'
   def stagedFastq2 = 'reads_2.fastq.gz'
+  def cloud = workflow.profile.tokenize(',').contains('awsbatch')
+  def manifestShaArg = (!cloud && params.index_manifest_sha256 != null) ? "--index_manifest_sha256 ${shellQuote(params.index_manifest_sha256.toString().trim())}" : ''
+  def provArg = !cloud ? '--write_provenance' : ''
   """
   set -euo pipefail
   export PYTHONPATH=${shellQuote(projectDir)}:\${PYTHONPATH:-}
@@ -41,6 +44,7 @@ process PROFILE_TAX {
   python ${shellQuote("${projectDir}/bin/tethys-profile-taxonomy.py")} \
     -1 ${shellQuote(stagedFastq1)} -2 ${shellQuote(stagedFastq2)} -n sample \
     -d ${shellQuote(index_dir)} -p ${shellQuote(task.cpus)} \
+    ${manifestShaArg} ${provArg} \
     -o profiling
 
   mv profiling/sample/output "\$outdir/\$sample/"
