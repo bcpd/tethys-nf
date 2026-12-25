@@ -25,6 +25,7 @@ from pyexeggutor import (
 )
 
 from tethys.index import (
+    required_index_artifacts,
     verify_index_integrity,
     write_sample_provenance,
 )
@@ -55,6 +56,7 @@ def main(args=None):
     parser_io.add_argument("-o","--project_directory", type=str, default="tethys_output/profiling/taxonomy", help = "path/to/project_directory")
     parser_io.add_argument("-d","--index_directory", type=str, required=True, help = "path/to/index_directory/")
     parser_io.add_argument("--index_manifest_sha256", type=str, default=None, help="Optional expected 64-hex SHA-256 digest of index/md5hashes.json verified before loading pickles")
+    parser_io.add_argument("--allow_unverified_legacy_index", action="store_true", help="Explicitly allow profiling a legacy manifest-free index without md5hashes.json verification (incompatible with --index_manifest_sha256 and --write_provenance)")
     parser_io.add_argument("--write_provenance", action="store_true", help="Write run_provenance.json into sample output directory for cross-run merge verification")
     parser_io.add_argument("-f","--output_format", type=str, choices={"tsv", "parquet"}, default="parquet", help = "Output format [Default: parquet]")
 
@@ -100,6 +102,11 @@ def main(args=None):
             if magic and magic != b"\x1f\x8b":
                 parser.error(f"{label} does not appear to be gzipped despite .gz extension: {path_str}")
 
+    if opts.allow_unverified_legacy_index and opts.index_manifest_sha256:
+        parser.error("--allow_unverified_legacy_index cannot be combined with --index_manifest_sha256")
+    if opts.allow_unverified_legacy_index and opts.write_provenance:
+        parser.error("--allow_unverified_legacy_index cannot be combined with --write_provenance")
+
     if bool(opts.forward_reads) ^ bool(opts.reverse_reads):
         parser.error("Provide both forward and reverse reads, or a precomputed sketch")
 
@@ -130,8 +137,6 @@ def main(args=None):
     if not os.path.exists(opts.sylph_executable):
         raise FileNotFoundError(f"sylph executable not found: {opts.sylph_executable}")
 
-    config = read_json(os.path.join(opts.index_directory, "config.json"))
-
     input_reads_format = check_reads_format(
         forward_reads=opts.forward_reads, 
         reverse_reads=opts.reverse_reads, 
@@ -145,9 +150,11 @@ def main(args=None):
     )
     verify_index_integrity(
         opts.index_directory,
-        ["config.json", "database/genome_to_data.pkl.gz"],
+        required_index_artifacts(opts.index_directory, mode="taxonomy"),
         expected_manifest_sha256=opts.index_manifest_sha256,
+        allow_unverified_legacy=bool(opts.allow_unverified_legacy_index),
     )
+    config = read_json(os.path.join(opts.index_directory, "config.json"))
 
     output_directory = os.path.join(opts.project_directory, opts.name)
     os.makedirs(output_directory, exist_ok=True)

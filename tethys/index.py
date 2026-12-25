@@ -6,7 +6,7 @@
 # Modified by the tethys-nf contributors for Nextflow integration,
 # EMBL-EBI pathway scoring, input/integrity validation, and profiling correctness.
 # See LICENSE and NOTICE.
-import ast, hashlib, json, re, sys, os, argparse, warnings, subprocess
+import ast, hashlib, json, re, sys, os, argparse, warnings, subprocess, shutil, tempfile
 from collections import defaultdict
 from pathlib import Path
 from pandas.errors import EmptyDataError
@@ -15,6 +15,26 @@ from tqdm import tqdm
 __program__ = os.path.split(sys.argv[0])[-1]
 
 _SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+
+SALMON_INDEX_REQUIRED_FILES: tuple[str, ...] = (
+    "seq.bin",
+    "info.json",
+    "pre_indexing.log",
+    "ref_indexing.log",
+    "ctable.bin",
+    "refAccumLengths.bin",
+    "mphf.bin",
+    "versionInfo.json",
+    "duplicate_clusters.tsv",
+    "ctg_offsets.bin",
+    "reflengths.bin",
+    "pos.bin",
+    "refseq.bin",
+    "complete_ref_lens.bin",
+    "rank.bin",
+)
+
+MANIFEST_EXCLUDED_TOPLEVEL_DIRS: frozenset[str] = frozenset({"logs", "tmp"})
 
 
 def parse_feature_collection(raw: str, *, line_no: int | None = None) -> set[str]:
@@ -73,7 +93,12 @@ def verify_file_sha256(path: str | Path, expected_sha256: str, label: str = "fil
 
 
 def build_index_md5_manifest(index_directory: str | Path) -> dict[str, str]:
-    """Compute canonical POSIX index-relative MD5 digests, excluding md5hashes.json itself."""
+    """Compute canonical POSIX index-relative MD5 digests for scientific index artifacts.
+
+    Covers config.json, database/**, salmon_index/** (and any other non-hidden
+    scientific files in the index root), while excluding md5hashes.json itself,
+    hidden entries (e.g. staging/backup dirs), and mutable top-level logs/ and tmp/.
+    """
     root = Path(index_directory)
     if not root.is_dir():
         raise FileNotFoundError(f"Index directory not found: {root}")
@@ -81,11 +106,174 @@ def build_index_md5_manifest(index_directory: str | Path) -> dict[str, str]:
     for path in sorted(root.rglob("*")):
         if not path.is_file():
             continue
-        rel = path.relative_to(root).as_posix()
+        rel_path = path.relative_to(root)
+        parts = rel_path.parts
+        if any(part.startswith(".") for part in parts):
+            continue
+        rel = rel_path.as_posix()
         if rel == "md5hashes.json":
+            continue
+        if parts and parts[0] in MANIFEST_EXCLUDED_TOPLEVEL_DIRS:
             continue
         manifest[rel] = md5_file(path)
     return manifest
+
+
+def collect_salmon_index_relpaths(
+    index_directory: str | Path,
+    manifest: dict[str, str] | None = None,
+) -> list[str]:
+    """Return canonical POSIX relpaths for all required and present Salmon index files."""
+    root = Path(index_directory)
+    rels: set[str] = {f"salmon_index/{fn}" for fn in SALMON_INDEX_REQUIRED_FILES}
+    salmon_dir = root / "salmon_index"
+    if salmon_dir.is_dir():
+        for path in sorted(salmon_dir.rglob("*")):
+            if not path.is_file():
+                continue
+            rel_path = path.relative_to(root)
+            if any(part.startswith(".") for part in rel_path.parts):
+                continue
+            rels.add(rel_path.as_posix())
+    if manifest is not None:
+        for key in manifest:
+            if key.startswith("salmon_index/"):
+                rels.add(key)
+    return sorted(rels)
+
+
+def required_index_artifacts(
+    index_directory: str | Path,
+    *,
+    mode: str,
+    config: dict | None = None,
+    manifest: dict[str, str] | None = None,
+) -> list[str]:
+    """Return the required canonical POSIX relpaths for a given consumer mode."""
+    root = Path(index_directory)
+    cfg = config or {}
+    if mode == "taxonomy":
+        return [
+            "config.json",
+            "database/genome_to_data.pkl.gz",
+            "database/genomes.syldb",
+        ]
+    if mode == "pathway":
+        rels = [
+            "config.json",
+            "database/gene_to_data.pkl.gz",
+            "database/genome_to_data.pkl.gz",
+        ]
+        if cfg.get("contains_pathways", False):
+            rels.append("database/modules_table.tsv")
+        rels.extend(collect_salmon_index_relpaths(root, manifest=manifest))
+        return rels
+    if mode == "update_with_genomes":
+        rels = [
+            "config.json",
+            "database/gene_to_data.pkl.gz",
+            "database/genome_to_data.pkl.gz",
+        ]
+        if cfg.get("contains_pathways", False):
+            rels.append("database/modules_table.tsv")
+        if (
+            cfg.get("contains_genome_filepaths", False)
+            or (root / "database" / "genomes.syldb").is_file()
+            or (manifest is not None and "database/genomes.syldb" in manifest)
+        ):
+            rels.append("database/genomes.syldb")
+        rels.extend(collect_salmon_index_relpaths(root, manifest=manifest))
+        return rels
+    if mode == "full":
+        rels = [
+            "config.json",
+            "database/gene_to_data.pkl.gz",
+            "database/genome_to_data.pkl.gz",
+            "database/genomes.syldb",
+        ]
+        if cfg.get("contains_pathways", False):
+            rels.append("database/modules_table.tsv")
+        rels.extend(collect_salmon_index_relpaths(root, manifest=manifest))
+        return rels
+    raise ValueError(f"Unknown index artifact mode: {mode!r}")
+
+
+def publish_staged_files_with_rollback(
+    target_root: str | Path,
+    stage_root: str | Path,
+    relpaths: list[str],
+    *,
+    replace_fn=os.replace,
+) -> None:
+    """Publish staged files into target_root with backup-and-rollback recovery.
+
+    Snapshots existing live files before replacing anything. If any replacement
+    fails, all modified/created targets are restored from the backup (or removed
+    if newly introduced) so the original index remains mutually consistent.
+    """
+    target = Path(target_root)
+    stage = Path(stage_root)
+    normalized_rels: list[str] = []
+    seen: set[str] = set()
+    for rel in relpaths:
+        canon = str(rel).replace("\\", "/").lstrip("./")
+        if canon not in seen:
+            seen.add(canon)
+            normalized_rels.append(canon)
+
+    for rel in normalized_rels:
+        staged_path = stage / rel
+        if not staged_path.is_file():
+            raise FileNotFoundError(f"Missing staged file for publication: {staged_path}")
+
+    backup_dir = Path(tempfile.mkdtemp(prefix=".tethys_backup_", dir=str(target)))
+    existed: dict[str, bool] = {}
+    applied: list[str] = []
+    current_rel: str | None = None
+    try:
+        for rel in normalized_rels:
+            live_path = target / rel
+            if live_path.is_file():
+                backup_path = backup_dir / rel
+                backup_path.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(live_path, backup_path)
+                existed[rel] = True
+            else:
+                existed[rel] = False
+
+        for rel in normalized_rels:
+            current_rel = rel
+            staged_path = stage / rel
+            live_path = target / rel
+            live_path.parent.mkdir(parents=True, exist_ok=True)
+            replace_fn(str(staged_path), str(live_path))
+            applied.append(rel)
+            current_rel = None
+    except BaseException:
+        to_restore = list(reversed(applied))
+        if current_rel is not None and current_rel not in to_restore:
+            to_restore.insert(0, current_rel)
+        rollback_errors: list[str] = []
+        for rel in to_restore:
+            live_path = target / rel
+            backup_path = backup_dir / rel
+            try:
+                if existed.get(rel, False):
+                    if backup_path.is_file():
+                        live_path.parent.mkdir(parents=True, exist_ok=True)
+                        os.replace(str(backup_path), str(live_path))
+                else:
+                    if live_path.exists():
+                        live_path.unlink()
+            except Exception as rb_exc:
+                rollback_errors.append(f"{rel}: {rb_exc}")
+        if rollback_errors:
+            raise RuntimeError(
+                f"Index publication failed and rollback encountered errors: {'; '.join(rollback_errors)}"
+            )
+        raise
+    finally:
+        shutil.rmtree(backup_dir, ignore_errors=True)
 
 
 def normalize_index_manifest(manifest: dict[str, str]) -> dict[str, str]:
@@ -128,11 +316,13 @@ def write_sample_provenance(
     branch: str,
     detection_policy: str = "legacy_gt_zero",
     pathway_engine: str | None = None,
-) -> Path | None:
+) -> Path:
     """Emit per-sample run_provenance.json referencing the index manifest SHA-256."""
     manifest_path = Path(index_directory) / "md5hashes.json"
     if not manifest_path.is_file():
-        return None
+        raise FileNotFoundError(
+            f"Cannot write run_provenance.json: missing index manifest {manifest_path}"
+        )
     payload = {
         "schema_version": 1,
         "branch": branch,
@@ -151,10 +341,17 @@ def verify_index_integrity(
     required_relpaths: list[str],
     *,
     expected_manifest_sha256: str | None = None,
-) -> None:
-    """Verify index manifest and artifact digests BEFORE any pickle.load() call."""
+    allow_unverified_legacy: bool = False,
+    verify_salmon_tree: bool = False,
+) -> dict[str, str] | None:
+    """Verify index manifest and artifact digests BEFORE any pickle.load() or profiler call."""
     root = Path(index_directory)
     manifest_path = root / "md5hashes.json"
+
+    if expected_manifest_sha256 is not None and allow_unverified_legacy:
+        raise ValueError(
+            "Cannot combine expected_manifest_sha256 with allow_unverified_legacy=True"
+        )
 
     if expected_manifest_sha256 is not None:
         if not manifest_path.is_file():
@@ -169,9 +366,27 @@ def verify_index_integrity(
         if not isinstance(parsed, dict):
             raise ValueError(f"Malformed index manifest (expected JSON object): {manifest_path}")
         manifest = normalize_index_manifest({str(k): str(v) for k, v in parsed.items()})
+    elif not allow_unverified_legacy:
+        raise FileNotFoundError(
+            f"Missing index manifest: {manifest_path}. "
+            "Current-format indexes require md5hashes.json for integrity verification; "
+            "pass --allow_unverified_legacy_index only for legacy manifest-free indexes."
+        )
 
+    rels_to_check: list[str] = []
+    seen: set[str] = set()
     for rel in required_relpaths:
         canonical_rel = str(rel).replace("\\", "/").lstrip("./")
+        if canonical_rel not in seen:
+            seen.add(canonical_rel)
+            rels_to_check.append(canonical_rel)
+    if verify_salmon_tree:
+        for rel in collect_salmon_index_relpaths(root, manifest=manifest):
+            if rel not in seen:
+                seen.add(rel)
+                rels_to_check.append(rel)
+
+    for canonical_rel in rels_to_check:
         target = root / canonical_rel
         if not target.is_file():
             raise FileNotFoundError(f"Missing required index artifact: {target}")
@@ -187,6 +402,7 @@ def verify_index_integrity(
                     f"MD5 mismatch for index artifact '{canonical_rel}' ({target}): "
                     f"expected {expected_md5.strip().lower()}, got {actual_md5.lower()}"
                 )
+    return manifest
 
 from pyexeggutor import (
     open_file_reader,
@@ -339,7 +555,7 @@ def load_pathway_database_and_check_inputs(index_directory, gene_to_data, logger
     return config, module_to_kos
 
 def check_salmon_index(salmon_index_directory, logger):
-    expected = ['seq.bin','info.json','pre_indexing.log','ref_indexing.log','ctable.bin','refAccumLengths.bin','mphf.bin','versionInfo.json','duplicate_clusters.tsv','ctg_offsets.bin','reflengths.bin','pos.bin','refseq.bin','complete_ref_lens.bin','rank.bin']
+    expected = list(SALMON_INDEX_REQUIRED_FILES)
     missing, empty = [], []
     if os.path.exists(salmon_index_directory):
         from pyexeggutor import get_file_size

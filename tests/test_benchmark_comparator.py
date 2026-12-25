@@ -190,6 +190,22 @@ class TestBenchmarkComparator(unittest.TestCase):
             self.assertIn("Excluded genome lists differ", joined)
             self.assertIn("feature.genome_clusters.nc[prevalence-ratio]", joined)
 
+    def test_duplicate_cds_identifier_and_record_count_mismatch_rejected(self):
+        from benchmarks.exact_dedup.run_benchmark import verify_lossless_equivalence
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            arm_a = _write_synthetic_arm(tmp / "arm_a")
+            arm_b = _write_synthetic_arm(tmp / "arm_b")
+            # Insert a conflicting earlier duplicate >g1_1 record before the original >g1_1 (4 vs 3 records)
+            cds_b = arm_b / "build" / "tethys" / "preprocess" / "cds.fasta.gz"
+            with gzip.open(cds_b, "wt", encoding="utf-8") as fh:
+                fh.write(">g1_1\nTTTTTT\n>g1_1\nATGAAA\n>g2_1\nATGCCC\n>g3_1\nATGGGG\n")
+            diffs = verify_lossless_equivalence(arm_a, arm_b)
+            joined = "\n".join(diffs)
+            self.assertIn("Duplicate CDS FASTA identifier 'g1_1'", joined)
+            self.assertIn("record counts differ: A=3, B=4", joined)
+
 
 class TestCpuPreflightValidation(unittest.TestCase):
     @unittest.skipUnless(shutil.which("nextflow"), "Nextflow is required for preflight validation tests")

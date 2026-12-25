@@ -125,23 +125,39 @@ def validate_merge_inputs(
             else:
                 raw_sha = prov.get("index_sha256")
                 raw_id = prov.get("index_id")
-                index_id = raw_sha if (isinstance(raw_sha, str) and raw_sha.strip()) else raw_id
-                if not isinstance(index_id, str) or not index_id.strip():
-                    raise ValueError(
-                        f"Malformed provenance at {prov_path}: missing non-empty 'index_sha256' or 'index_id'"
-                    )
-                index_id = index_id.strip()
-                if require_provenance and not _SHA256_HEX_RE.fullmatch(index_id):
-                    raise ValueError(
-                        f"Strict provenance at {prov_path} requires a 64-hex SHA-256 'index_sha256', got {index_id!r}"
-                    )
+                has_sha = isinstance(raw_sha, str) and bool(raw_sha.strip())
+                has_id = isinstance(raw_id, str) and bool(raw_id.strip())
+                if require_provenance:
+                    if not has_sha:
+                        raise ValueError(
+                            f"Strict provenance at {prov_path} requires explicit 64-hex SHA-256 'index_sha256'"
+                        )
+                    sha_val = raw_sha.strip()
+                    if not _SHA256_HEX_RE.fullmatch(sha_val):
+                        raise ValueError(
+                            f"Strict provenance at {prov_path} requires a 64-hex SHA-256 'index_sha256', got {sha_val!r}"
+                        )
+                    norm_index_id = sha_val.lower()
+                    is_hex_digest = True
+                else:
+                    if has_sha:
+                        raw_val = raw_sha.strip()
+                    elif has_id:
+                        raw_val = raw_id.strip()
+                    else:
+                        raise ValueError(
+                            f"Malformed provenance at {prov_path}: missing non-empty 'index_sha256' or 'index_id'"
+                        )
+                    is_hex_digest = bool(_SHA256_HEX_RE.fullmatch(raw_val))
+                    # Normalize case only for validated 64-hex SHA-256 digests; preserve exact case for legacy opaque IDs.
+                    norm_index_id = raw_val.lower() if is_hex_digest else raw_val
                 policy = prov.get("detection_policy")
                 if require_provenance and (not isinstance(policy, str) or not policy.strip()):
                     raise ValueError(
                         f"Strict provenance at {prov_path} requires a non-empty 'detection_policy'"
                     )
                 norm_policy = policy.strip() if isinstance(policy, str) and policy.strip() else None
-                provenance_entries.append((branch_name, sample_id, index_id.lower(), norm_policy, prov_path))
+                provenance_entries.append((branch_name, sample_id, norm_index_id, norm_policy, prov_path, is_hex_digest))
 
     if require_provenance and missing_provenance:
         raise ValueError(
@@ -156,7 +172,7 @@ def validate_merge_inputs(
     if provenance_entries:
         index_ids = {entry[2] for entry in provenance_entries}
         if len(index_ids) > 1:
-            details = ", ".join(f"{b}:{s}={iid}" for b, s, iid, _, _ in provenance_entries)
+            details = ", ".join(f"{b}:{s}={iid}" for b, s, iid, _, _, _ in provenance_entries)
             raise ValueError(f"Mixed index identities across merged samples: {details}")
         policies = {entry[3] for entry in provenance_entries if entry[3] is not None}
         if len(policies) > 1:
@@ -164,10 +180,15 @@ def validate_merge_inputs(
 
         if index_directory:
             md5_path = Path(index_directory) / "md5hashes.json"
+            if require_provenance and not md5_path.is_file():
+                raise FileNotFoundError(
+                    f"Strict provenance verification requires index manifest {md5_path}, which is missing"
+                )
             if md5_path.is_file():
                 expected_idx_sha = _sha256_file(md5_path)
                 recorded_idx_id = next(iter(index_ids))
-                if len(recorded_idx_id) == 64 and recorded_idx_id.lower() != expected_idx_sha.lower():
+                recorded_is_hex = any(entry[5] for entry in provenance_entries)
+                if (require_provenance or recorded_is_hex) and recorded_idx_id.lower() != expected_idx_sha.lower():
                     raise ValueError(
                         f"Sample provenance index SHA-256 '{recorded_idx_id}' does not match "
                         f"--index_directory md5hashes.json SHA-256 '{expected_idx_sha}'"

@@ -280,6 +280,7 @@ class TestEbiPathwayAdapter(unittest.TestCase):
 @unittest.skipUnless(all(find_spec(dep) for dep in EBI_DEPS), "EBI pathway dependencies required")
 class TestEbiProfileEndToEnd(unittest.TestCase):
     def _build_mock_index(self, idx_dir: Path, *, legacy_only: bool = False) -> Path:
+        from tethys.index import build_index_md5_manifest
         from tethys.pathway_ebi import EBI_ENGINE_NAME, get_ebi_engine_version, get_packaged_modules_table_path
 
         (idx_dir / "database").mkdir(parents=True, exist_ok=True)
@@ -316,15 +317,10 @@ class TestEbiProfileEndToEnd(unittest.TestCase):
             "contains_pathways": True,
             "contains_genome_cluster_mapping": True,
         }
-        manifest = {
-            "database/gene_to_data.pkl.gz": _md5_file(idx_dir / "database" / "gene_to_data.pkl.gz"),
-            "database/genome_to_data.pkl.gz": _md5_file(idx_dir / "database" / "genome_to_data.pkl.gz"),
-        }
         if legacy_only:
             legacy_pkl = idx_dir / "database" / "pathway_to_data.pkl.gz"
             with gzip.open(legacy_pkl, "wb") as fh:
                 pickle.dump({"M00008": {"ko_to_nodes": {}}}, fh)
-            manifest["database/pathway_to_data.pkl.gz"] = _md5_file(legacy_pkl)
         else:
             src_tsv = get_packaged_modules_table_path()
             dst_tsv = idx_dir / "database" / "modules_table.tsv"
@@ -333,10 +329,9 @@ class TestEbiProfileEndToEnd(unittest.TestCase):
             config["pathway_engine_version"] = get_ebi_engine_version()
             config["pathway_db_source"] = "packaged"
             config["pathway_db_sha256"] = _sha256_file(dst_tsv)
-            manifest["database/modules_table.tsv"] = _md5_file(dst_tsv)
 
         (idx_dir / "config.json").write_text(json.dumps(config, indent=2), encoding="utf-8")
-        manifest["config.json"] = _md5_file(idx_dir / "config.json")
+        manifest = build_index_md5_manifest(idx_dir)
         (idx_dir / "md5hashes.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
         return idx_dir
 

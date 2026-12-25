@@ -25,6 +25,7 @@ from pyexeggutor import (
 )
 from tethys.index import(
     check_salmon_index,
+    required_index_artifacts,
     verify_file_sha256,
     verify_index_integrity,
     write_sample_provenance,
@@ -94,6 +95,7 @@ def main(args=None):
     parser_io.add_argument("-o","--project_directory", type=str, default="tethys_output/profiling/pathway")
     parser_io.add_argument("-d","--index_directory", type=str, required=True)
     parser_io.add_argument("--index_manifest_sha256", type=str, default=None, help="Optional expected 64-hex SHA-256 digest of index/md5hashes.json verified before loading pickles")
+    parser_io.add_argument("--allow_unverified_legacy_index", action="store_true", help="Explicitly allow profiling a legacy manifest-free index without md5hashes.json verification (incompatible with --index_manifest_sha256 and --write_provenance)")
     parser_io.add_argument("--write_provenance", action="store_true", help="Write run_provenance.json into sample output directory for cross-run merge verification")
     parser_io.add_argument("-f","--output_format", type=str, choices={"tsv", "parquet"}, default="parquet")
 
@@ -138,6 +140,11 @@ def main(args=None):
             if magic and magic != b"\x1f\x8b":
                 parser.error(f"{label} does not appear to be gzipped despite .gz extension: {path_str}")
 
+    if opts.allow_unverified_legacy_index and opts.index_manifest_sha256:
+        parser.error("--allow_unverified_legacy_index cannot be combined with --index_manifest_sha256")
+    if opts.allow_unverified_legacy_index and opts.write_provenance:
+        parser.error("--allow_unverified_legacy_index cannot be combined with --write_provenance")
+
     if bool(opts.forward_reads) ^ bool(opts.reverse_reads):
         parser.error("Forward and reverse reads must be provided together")
 
@@ -172,6 +179,12 @@ def main(args=None):
     if needs_samtools and not os.path.exists(opts.samtools_executable):
         raise FileNotFoundError(f"samtools executable not found: {opts.samtools_executable}")
     
+    verify_index_integrity(
+        opts.index_directory,
+        ["config.json"],
+        expected_manifest_sha256=opts.index_manifest_sha256,
+        allow_unverified_legacy=bool(opts.allow_unverified_legacy_index),
+    )
     config = read_json(os.path.join(opts.index_directory, "config.json"))
 
     logger.info("Checking Salmon index") 
@@ -211,13 +224,13 @@ def main(args=None):
     else:
         logger.warning("No pathways available in index; pathway abundances/coverage will be omitted")
 
-    required_artifacts = ["config.json", "database/gene_to_data.pkl.gz", "database/genome_to_data.pkl.gz"]
-    if config.get("contains_pathways", False):
-        required_artifacts.append(f"database/{MODULES_TABLE_FILENAME}")
+    required_artifacts = required_index_artifacts(opts.index_directory, mode="pathway", config=config)
     verify_index_integrity(
         opts.index_directory,
         required_artifacts,
         expected_manifest_sha256=opts.index_manifest_sha256,
+        allow_unverified_legacy=bool(opts.allow_unverified_legacy_index),
+        verify_salmon_tree=True,
     )
     if config.get("contains_pathways", False) and config.get("pathway_db_sha256"):
         verify_file_sha256(

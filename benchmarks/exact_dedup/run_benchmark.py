@@ -36,20 +36,48 @@ import xarray as xr
 REPO = Path(__file__).resolve().parents[2]
 
 
-def _read_fasta_dict(gz_path: Path) -> dict[str, str]:
+def _read_fasta_checked(gz_path: Path) -> tuple[dict[str, str], int, list[str]]:
+    """Read a gzipped FASTA into (id -> seq, record_count, errors), rejecting duplicates."""
     seqs: dict[str, list[str]] = {}
-    current = None
+    errors: list[str] = []
+    record_count = 0
+    current: str | None = None
+    skip_current = False
     with gzip.open(gz_path, "rt", encoding="utf-8") as fh:
-        for line in fh:
-            line = line.strip()
+        for line_no, raw in enumerate(fh, start=1):
+            line = raw.strip()
             if not line:
                 continue
             if line.startswith(">"):
-                current = line[1:].split()[0]
-                seqs[current] = []
-            elif current is not None:
-                seqs[current].append(line)
-    return {k: "".join(v) for k, v in seqs.items()}
+                record_count += 1
+                tokens = line[1:].split()
+                if not tokens:
+                    errors.append(f"Empty FASTA header at line {line_no} in {gz_path.name}")
+                    current = None
+                    skip_current = True
+                    continue
+                header = tokens[0]
+                if header in seqs:
+                    errors.append(f"Duplicate CDS FASTA identifier '{header}' in {gz_path.name}")
+                    current = None
+                    skip_current = True
+                else:
+                    seqs[header] = []
+                    current = header
+                    skip_current = False
+            elif not skip_current:
+                if current is None:
+                    errors.append(f"Sequence data before first FASTA header at line {line_no} in {gz_path.name}")
+                else:
+                    seqs[current].append(line)
+    return {k: "".join(v) for k, v in seqs.items()}, record_count, errors
+
+
+def _read_fasta_dict(gz_path: Path) -> dict[str, str]:
+    seqs, _, errors = _read_fasta_checked(gz_path)
+    if errors:
+        raise ValueError("; ".join(errors))
+    return seqs
 
 
 def _parse_duration_seconds(raw: str) -> float:
@@ -195,9 +223,15 @@ def verify_lossless_equivalence(dir_a: Path, dir_b: Path) -> list[str]:
                 for cid_a, members in clusters_a.items()
             }
 
-    # 3. cds.fasta.gz exact sequence identity per gene
-    cds_a = _read_fasta_dict(dir_a / "build/tethys/preprocess/cds.fasta.gz")
-    cds_b = _read_fasta_dict(dir_b / "build/tethys/preprocess/cds.fasta.gz")
+    # 3. cds.fasta.gz exact sequence identity, record counts, and duplicate-ID rejection
+    cds_a, count_a, errs_cds_a = _read_fasta_checked(dir_a / "build/tethys/preprocess/cds.fasta.gz")
+    cds_b, count_b, errs_cds_b = _read_fasta_checked(dir_b / "build/tethys/preprocess/cds.fasta.gz")
+    for err in errs_cds_a:
+        diffs.append(f"Arm A {err}")
+    for err in errs_cds_b:
+        diffs.append(f"Arm B {err}")
+    if count_a != count_b:
+        diffs.append(f"cds.fasta.gz record counts differ: A={count_a}, B={count_b}")
     if cds_a != cds_b:
         diffs.append(f"cds.fasta.gz differs: A={len(cds_a)}, B={len(cds_b)}")
 
