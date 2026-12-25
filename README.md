@@ -16,7 +16,7 @@ Its intended use is to build a reusable index from user-selected microbial genom
 - **Genome- and species-cluster-level profiling:** `Sylph` estimates taxonomic and sequence abundance against retained whole-genome assemblies, and `Salmon` estimates gene and KO abundance (read counts and Transcripts Per Million, TPM), KO detection per genome and cluster, and KEGG pathway coverage and abundance against KO-annotated CDSs. Outputs are written per sample as Parquet tables and merged across samples into NetCDF (`xarray`) datasets:
   - Per-gene read counts and TPMs are split across a gene's KOs by default.
   - At the species-cluster (`genome_clusters`) level, additive abundance counts/TPMs sum across member genomes; `feature_prevalence` counts how many member genomes in the cluster have a detected KO in that sample (`feature_prevalence-binary` is 1 if any member is detected, and `feature_prevalence-ratio` divides that count by the number of indexed genomes in the cluster); and pathway coverage is recomputed on the cluster's KO union (so high cluster coverage does not require any single genome to encode the full pathway).
-- **Catalog-scaling features (`1.1.0-dev`):**
+- **Catalog-scaling features (`v1.1.0`):**
   - **Primary acceleration option:** Lossless exact protein deduplication (`--cluster_proteins true --protein_clustering_mode exact`) deduplicates identical normalized amino-acid sequences prior to `KOfamScan` and propagates KO calls back to all member CDSs while preserving per-genome Salmon resolution.
   - **Experimental options:** `eggNOG-mapper` KO calling (`--annotation_backend eggnog`), approximate `MMseqs2 linclust` protein clustering (`--protein_clustering_mode linclust`), EBI MGnify pre-annotated genome ingestion, and read-guided Sylph GTDB pre-filtering.
   - Annotation and pathway database provenance recorded in `build/tethys/index/config.json`.
@@ -27,7 +27,7 @@ Current validation establishes workflow execution and selected numerical and com
 
 ## Project Status, Supported Scope & Limitations
 
-- **Release status:** Unreleased (`1.1.0-dev`). See [CHANGELOG.md](CHANGELOG.md) for development release notes and [NOTICE](NOTICE) for Apache-2.0 third-party software attributions and KEGG data terms.
+- **Release status:** **`v1.1.0`**. See [CHANGELOG.md](CHANGELOG.md) for release notes and [NOTICE](NOTICE) for Apache-2.0 third-party software attributions and KEGG data terms.
 - **Primary supported configuration:** Native **Linux `x86_64`** (`-profile conda,linux` or `-profile docker,linux`), local assemblies (`--genomes_dir`), `KOfamScan` (`--annotation_backend kofamscan`, with optional lossless `--cluster_proteins true --protein_clustering_mode exact`), `Salmon` + `Sylph`, and **EMBL-EBI `kegg-pathways-completeness==1.4.4`** (`--pathway_db packaged` or local plain-text `modules_table.tsv`).
 - **Experimental / secondary features (not yet biologically benchmarked; use with caution):** `eggNOG-mapper`, `MMseqs2 linclust`, EBI MGnify ingestion, read-guided GTDB pre-filtering, `CheckM2`, and macOS arm64 Docker (`linux/amd64` emulation). Legacy AWS Batch (`-profile awsbatch`) remains on the frozen **`v1.0.0`** release contract (see [AWS Batch Guide](docs/aws_batch.md)).
 - **Documented analytical semantics & known limitations:**
@@ -35,7 +35,7 @@ Current validation establishes workflow execution and selected numerical and com
   - **EMBL-EBI pathway completeness (`kegg-pathways-completeness==1.4.4`):** Evaluates 573 packaged KEGG module definitions, normalized from EBI's `0–100` (2-decimal percentage) to `[0.0, 1.0]`, using an `O(V + E)` constant-total-weight DAG dynamic program (custom definitions with unequal path weights fall back to a state-tracking DP whose complexity depends on the number of distinct reachable accumulated weights). Multi-subunit complexes (`+`) receive **proportional subunit credit** (`1/k` per subunit); optional subunits (`-Kxxxxx`) and unknown-step placeholders (`--`) carry weight `0`. Nested module references are not recursively evaluated: with KO-only inputs, 6 wholly nested super-modules (`M00611`–`M00614`, `M00617`–`M00618`) score `0`, while 2 mixed KO/module definitions (`M00615`, `M00616`) can reach `0.5` through their explicit KO components. In packaged EBI `1.4.4`, `M01062` has an upstream trailing-space parsing quirk that caps observed KO-only completeness at `0.75`. Modules with no detected associated KOs may be absent from reported matrices.
   - **Pathway abundance semantics:** Module abundance is computed by summing abundances of all KOs associated with a module. Shared KOs contribute their abundance to every associated module, and optional or alternative KOs can contribute abundance even when contributing little or no completeness. Module abundances are therefore **non-additive across modules** and must not be interpreted as metabolic activity or flux.
   - **Prevalence dtype, missingness & memory:** Merged NetCDF `feature_prevalence` uses signed `int32` (`feature_prevalence-binary` uses `int8` constrained to `{0, 1}`). When running standalone `bin/tethys-merge.py` without `--fillna_with_zeros` (`-z`, a standalone merge CLI flag not exposed as a Nextflow workflow parameter), missing outer-aligned cells use CF `_FillValue = -1` (decoding to `NaN` with `mask_and_scale=True` and raw `-1` with `mask_and_scale=False`). A `0` within an observed sample matrix and a missing coordinate introduced by outer alignment have distinct origins—do not treat missing coordinates automatically as confirmed biological absence. Merged NetCDF files store dense arrays across `(samples, genomes/clusters, features/pathways)`; per-sample Parquet tables under `${outdir}/profile/` avoid cross-sample dense outer-product expansion (while remaining dense over each sample's observed genome and KO axes).
-  - **Input trust, integrity verification & KEGG data rights:** In the local EBI engine, pathway definitions are parsed purely from plain-text `modules_table.tsv` (zero pathway-definition pickle deserialization) with optional `--pathway_db_sha256` verification. Scientific index artifacts (`config.json`, `database/*` including `gene_to_data.pkl.gz`, `genome_to_data.pkl.gz`, `genomes.syldb`, and `modules_table.tsv`, plus all `salmon_index/*` files—excluding mutable `logs/` and `tmp/`) are verified against canonical index-relative `md5hashes.json` manifests (and optional `--index_manifest_sha256`) before profiling or updating; manifest-free legacy indexes are rejected by default unless explicitly enabled via the standalone `--allow_unverified_legacy_index` CLI flag. Index pickles (`gene_to_data.pkl.gz`, `genome_to_data.pkl.gz`) remain trusted-source artifacts. External upstream annotation databases (including KOfam HMMs and eggNOG database files/taxonomy pickles when using `--annotation_backend eggnog`) are tracked separately via annotation database fingerprinting (`tethys/annotations.py`, recorded in `index/config.json`) rather than the index `md5hashes.json` manifest, and also remain trusted-source artifacts. Open-source software licenses do not cover Kanehisa Laboratories' KEGG definitions or KOfam HMMs; note that the installed `kegg-pathways-completeness==1.4.4` dependency bundles `modules_table.tsv` and `graphs.pkl`, so locally built runtime images and pathway-enabled indexes contain KEGG-derived definitions—verify KEGG licensing permissions before distributing images or indexes (see [NOTICE](NOTICE)).
+  - **Input trust, integrity verification & KEGG data rights:** In the local EBI engine, pathway definitions are parsed purely from plain-text `modules_table.tsv` (zero pathway-definition pickle deserialization) with optional `--pathway_db_sha256` verification. Scientific index artifacts (`config.json`, `database/*` including `gene_to_data.pkl.gz`, `genome_to_data.pkl.gz`, `genomes.syldb`, and `modules_table.tsv`, plus all `salmon_index/*` files—excluding mutable top-level `logs/` and `tmp/`) are verified against canonical index-relative `md5hashes.json` manifests (and optional `--index_manifest_sha256`) before profiling or updating; manifest-free legacy indexes are rejected by default unless explicitly enabled via the standalone `--allow_unverified_legacy_index` CLI flag. Standalone `--update_with_genomes` updates stage the new sketch, metadata, config, replacement `md5hashes.json`, and execution logs together and publish via backup-and-rollback recovery so failed updates restore the original consistent index. Index pickles (`gene_to_data.pkl.gz`, `genome_to_data.pkl.gz`) remain trusted-source artifacts. External upstream annotation databases (including KOfam HMMs and eggNOG database files/taxonomy pickles when using `--annotation_backend eggnog`) are tracked separately via annotation database fingerprinting (`tethys/annotations.py`, recorded in `index/config.json`) rather than the index `md5hashes.json` manifest, and also remain trusted-source artifacts. Open-source software licenses do not cover Kanehisa Laboratories' KEGG definitions or KOfam HMMs; note that the installed `kegg-pathways-completeness==1.4.4` dependency bundles `modules_table.tsv` and `graphs.pkl`, so locally built runtime images and pathway-enabled indexes contain KEGG-derived definitions—verify KEGG licensing permissions before distributing images or indexes (see [NOTICE](NOTICE)).
 
 ---
 
@@ -51,7 +51,7 @@ Current validation establishes workflow execution and selected numerical and com
 | **Read-guided GTDB catalog** *(optionally + study MAGs)* | `--gtdb_syldb ... --samplesheet ...` | **Experimental:** Screens reads against GTDB first and fetches detected species (or conspecific relatives) instead of indexing all of GTDB |
 | **Profile new samples against a prebuilt index** | `--mode profile --index_dir <prev>/build/tethys/index --samplesheet ...` | **Primary:** Skips clustering, gene calling, annotation, and indexing; produces per-sample profiles and merged NetCDF artifacts |
 | **Re-merge existing profile outputs** | `--mode merge --index_dir <prev>/build/tethys/index --outdir <dir>` | **Primary:** Rebuilds `${outdir}/artifacts/*.nc` from all sample folders currently under `${outdir}/profile/{tax,func}/` |
-| **AWS Batch (`linux/amd64`)** | Complete frozen `v1.0.0` checkout + `-profile awsbatch --skip_checkm2 true` | **Legacy (`v1.0.0` contract):** Requires checking out tag `v1.0.0` with matching frozen `v1.0.0` images and `database.pkl.gz`; do not mix `1.1.0-dev` images with legacy pickles (see [docs/aws_batch.md](docs/aws_batch.md)) |
+| **AWS Batch (`linux/amd64`)** | Complete frozen `v1.0.0` checkout + `-profile awsbatch --skip_checkm2 true` | **Legacy (`v1.0.0` contract):** Requires checking out tag `v1.0.0` with matching frozen `v1.0.0` images and `database.pkl.gz`; do not mix `v1.1.0` images with legacy pickles (see [docs/aws_batch.md](docs/aws_batch.md)) |
 
 ---
 
@@ -74,7 +74,7 @@ mv nextflow "$HOME/.local/bin/"
 export PATH="$HOME/.local/bin:$PATH"
 nextflow -version
 
-# Clone repository (use main for 1.1.0-dev, or checkout v1.0.0 for legacy AWS Batch)
+# Clone repository (use main or tag v1.1.0; checkout v1.0.0 for legacy AWS Batch)
 git clone https://github.com/bcpd/tethys-nf.git
 cd tethys-nf
 ```
@@ -239,7 +239,7 @@ nextflow run . -profile docker,linux \
   --outdir ./cohort_results
 ```
 
-### 4. Scaling workflows (`1.1.0-dev`)
+### 4. Scaling workflows (`v1.1.0`)
 
 **Lossless exact protein deduplication with `KOfamScan` (primary acceleration option for redundant catalogs):**
 Deduplicates identical normalized amino-acid sequences (uppercase, stripping trailing `*` stops and whitespace) before `KOfamScan` and maps KO calls back to all member CDSs:
@@ -354,7 +354,7 @@ nextflow run . -profile conda,linux -resume \
 | `--skip_checkm2` | `false` | Set `true` to skip CheckM2 QC (required in every mode on `-profile awsbatch`) |
 | `--checkm2_db` | `null` | Local CheckM2 DB root directory containing `CheckM2_database/*.dmnd` (fallback: `$CHECKM2DB`, then `${projectDir}/databases/checkm2`; attempts download if `.dmnd` is absent) |
 
-### Functional annotation, protein clustering & provenance (`1.1.0-dev`)
+### Functional annotation, protein clustering & provenance (`v1.1.0`)
 | Parameter | Default | Description |
 | --- | --- | --- |
 | `--annotation_backend` | `kofamscan` | `kofamscan` *(default)*, `pykofamsearch`, or `eggnog` |
@@ -374,7 +374,7 @@ nextflow run . -profile conda,linux -resume \
 | `--record_annotation_provenance` | `true` | Record `annotation_backend` and DB version/checksum in `index/config.json` (`false` omits `RECORD_KOFAM_META` on plain legacy KOfam builds; always off on `awsbatch`) |
 | `--full_db_checksum` | `false` | Compute full-content SHA-256 across selected scientific DB artifacts (`ko_list`, `profiles/*.hmm`, eggNOG DB files) instead of fast sampling above 64 MiB per file or 64 MiB aggregate KOfam HMMs, and full-content Nextflow `-resume` input revision tracking across local mirror/MGnify/cache/index trees (instead of size/mtime sampling above 64 files or 16 MiB); MGnify provenance reports `unavailable` for upstream DB digests |
 
-### EBI MGnify pre-annotated ingestion (`1.1.0-dev`, experimental)
+### EBI MGnify pre-annotated ingestion (`v1.1.0`, experimental)
 | Parameter | Default | Description |
 | --- | --- | --- |
 | `--mgnify_manifest` | `null` | Explicit MGnify CSV/TSV manifest (mutually exclusive with `--mgnify_dir`) |
@@ -382,7 +382,7 @@ nextflow run . -profile conda,linux -resume \
 | `--mgnify_metadata` | `null` | Optional MGnify `genomes-all_metadata.tsv[.gz]` for species-rep provenance (supplies metadata only, not genomes) |
 | `--allow_mixed_annotations` | `false` | Explicitly allow combining MGnify (`eggNOG`) with `kofamscan`/`pykofamsearch` de-novo inputs (including potential `--gtdb_syldb` inputs) |
 
-### Read-guided Sylph GTDB pre-filter (`1.1.0-dev`, experimental)
+### Read-guided Sylph GTDB pre-filter (`v1.1.0`, experimental)
 | Parameter | Default | Description |
 | --- | --- | --- |
 | `--gtdb_syldb` | `null` | Prebuilt GTDB `.syldb` sketch enabling read-guided pre-filtering (`--mode build` or `all` only) |
@@ -410,7 +410,7 @@ nextflow run . -profile conda,linux -resume \
 
 ## Running on AWS Batch
 
-`tethys-nf` includes a legacy `-profile awsbatch` setup on the frozen **`v1.0.0`** release contract (standard `KOfamScan` + frozen `database.pkl.gz` pathway archive on AWS Batch + S3; `--skip_checkm2 true` is required). To run on AWS Batch, check out tag `v1.0.0` and use matching frozen `v1.0.0` images—do not mix `1.1.0-dev` runtime images with a legacy pathway pickle. See the **[AWS Batch Guide](docs/aws_batch.md)** for full setup, execution, and cleanup instructions.
+`tethys-nf` includes a legacy `-profile awsbatch` setup on the frozen **`v1.0.0`** release contract (standard `KOfamScan` + frozen `database.pkl.gz` pathway archive on AWS Batch + S3; `--skip_checkm2 true` is required). To run on AWS Batch, check out tag `v1.0.0` and use matching frozen `v1.0.0` images—do not mix `v1.1.0` runtime images with a legacy pathway pickle. See the **[AWS Batch Guide](docs/aws_batch.md)** for full setup, execution, and cleanup instructions.
 
 ---
 

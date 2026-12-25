@@ -2,7 +2,7 @@
 
 All notable changes to `tethys-nf` are documented in this file.
 
-## [Unreleased] (1.1.0-dev)
+## [1.1.0] — EMBL-EBI Pathway Engine, Integrity Hardening & Catalog Scaling
 
 ### Breaking Changes
 - **Pathway engine migrated from `kegg-pathway-profiler` to EMBL-EBI `kegg-pathways-completeness==1.4.4` (Apache-2.0):**

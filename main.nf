@@ -243,9 +243,7 @@ def verifyLocalIndexManifest(idxRoot, runMode, expectedManifestSha) {
       stream.filter { p -> java.nio.file.Files.isRegularFile(p) }.forEach { p ->
         def relPath = idxRoot.relativize(p)
         def parts = (0..<relPath.getNameCount()).collect { idx -> relPath.getName(idx).toString() }
-        if( !parts.any { part -> part.startsWith('.') } ) {
-          requiredArtifacts.add(parts.join('/'))
-        }
+        requiredArtifacts.add(parts.join('/'))
       }
     }
   }
