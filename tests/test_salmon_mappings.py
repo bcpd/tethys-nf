@@ -70,6 +70,7 @@ class TestSalmonMappings(unittest.TestCase):
             )
             (idx / "md5hashes.json").write_text(
                 json.dumps({
+                    "config.json": _md5_file(idx / "config.json"),
                     "database/gene_to_data.pkl.gz": _md5_file(idx / "database" / "gene_to_data.pkl.gz"),
                     "database/genome_to_data.pkl.gz": _md5_file(idx / "database" / "genome_to_data.pkl.gz"),
                     "database/modules_table.tsv": _md5_file(dst_tsv),
@@ -146,6 +147,63 @@ class TestSalmonMappings(unittest.TestCase):
             )
             self.assertNotEqual(res_bam.returncode, 0, res_bam.stdout)
             self.assertIn("samtools executable not found", res_bam.stdout)
+
+            # 4) Failing Salmon under BAM and sorted.bam MUST fail (no pipe masking, even with pre-existing files)
+            failing_salmon = tmp / "failing_salmon"
+            failing_salmon.write_text(
+                "#!/bin/sh\n"
+                "echo 'salmon crashed' >&2\n"
+                "exit 17\n",
+                encoding="utf-8",
+            )
+            failing_salmon.chmod(0o755)
+            fake_samtools_ok = tmp / "fake_samtools_ok"
+            fake_samtools_ok.write_text(
+                "#!/bin/sh\n"
+                "out=''\n"
+                "while [ $# -gt 0 ]; do\n"
+                "  if [ \"$1\" = '-o' ]; then out=\"$2\"; shift 2; continue; fi\n"
+                "  shift\n"
+                "done\n"
+                "printf 'BAMDATA' > \"$out\"\n",
+                encoding="utf-8",
+            )
+            fake_samtools_ok.chmod(0o755)
+            for fmt in ("bam", "sorted.bam"):
+                fail_out = tmp / f"fail_salmon_{fmt.replace('.', '_')}"
+                inter = fail_out / "s1" / "intermediate"
+                inter.mkdir(parents=True)
+                (inter / "quant.sf").write_text("Name\tLength\tEffectiveLength\tTPM\tNumReads\ng1\t100\t80\t1\t1\n", encoding="utf-8")
+                (inter / f"mapped.{fmt}").write_bytes(b"PREEXISTING")
+                res_fail = subprocess.run(
+                    [
+                        sys.executable, str(REPO / "bin" / "tethys-profile-pathway.py"),
+                        "-1", str(r1), "-2", str(r2), "-n", "s1",
+                        "-d", str(idx), "-o", str(fail_out),
+                        "--salmon_executable", str(failing_salmon),
+                        "--samtools_executable", str(fake_samtools_ok),
+                        "--salmon_include_mappings", "--alignment_format", fmt,
+                    ],
+                    env=stripped_env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=30,
+                )
+                self.assertNotEqual(res_fail.returncode, 0, f"Failing salmon under {fmt} must fail:\n{res_fail.stdout}")
+
+            # 5) Failing samtools under BAM must fail non-zero
+            failing_samtools = tmp / "failing_samtools"
+            failing_samtools.write_text("#!/bin/sh\necho 'samtools failed' >&2\nexit 9\n", encoding="utf-8")
+            failing_samtools.chmod(0o755)
+            res_samtools_fail = subprocess.run(
+                [
+                    sys.executable, str(REPO / "bin" / "tethys-profile-pathway.py"),
+                    "-1", str(r1), "-2", str(r2), "-n", "s1",
+                    "-d", str(idx), "-o", str(tmp / "fail_samtools"),
+                    "--salmon_executable", str(fake_salmon),
+                    "--samtools_executable", str(failing_samtools),
+                    "--salmon_include_mappings", "--alignment_format", "bam",
+                ],
+                env=stripped_env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=30,
+            )
+            self.assertNotEqual(res_samtools_fail.returncode, 0, res_samtools_fail.stdout)
 
     @unittest.skipUnless(shutil.which("nextflow"), "Nextflow required for profile_func mapping tests")
     def test_profile_func_default_omits_sam_and_opt_in_publishes_mapping(self):

@@ -208,6 +208,74 @@ class TestEbiPathwayAdapter(unittest.TestCase):
         self.assertEqual(list(df_path.index.names), ["id_genome", "id_pathway"])
         self.assertEqual(list(df_path.columns), ["number_of_reads", "tpm", "coverage"])
 
+    def test_super_modules_and_m01062_upstream_behavior(self):
+        from tethys.pathway_ebi import score_module_completeness
+
+        all_kos = {tok for tok in self.db.ko_to_modules if tok.startswith("K")}
+        wholly_nested = ["M00611", "M00612", "M00613", "M00614", "M00617", "M00618"]
+        for mod in wholly_nested:
+            self.assertEqual(
+                score_module_completeness(self.db.compiled[mod], all_kos),
+                0.0,
+                f"Expected wholly nested super-module {mod} to score 0.0 on KO-only input",
+            )
+
+        for mod in ("M00615", "M00616"):
+            self.assertEqual(
+                score_module_completeness(self.db.compiled[mod], all_kos),
+                0.5,
+                f"Expected mixed KO/module super-module {mod} to reach 0.5 on KO-only input",
+            )
+
+        # Upstream EBI 1.4.4 M01062 contains a trailing space inside a parenthesized group,
+        # introducing an empty weighted edge (weight 0.25) that caps KO-only coverage at 0.75.
+        self.assertEqual(
+            score_module_completeness(self.db.compiled["M01062"], all_kos),
+            0.75,
+        )
+
+    def test_validate_modules_table_rejects_duplicate_headers_and_modules(self):
+        from tethys.pathway_ebi import build_compiled_module_graphs, validate_modules_table
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            dup_hdr = tmp / "dup_hdr.tsv"
+            dup_hdr.write_text(
+                "module\tdefinition\tmodule\nM00005\tK00948\tM00005\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "duplicate header columns"):
+                validate_modules_table(dup_hdr)
+
+            dup_mod = tmp / "dup_mod.tsv"
+            dup_mod.write_text(
+                "module\tdefinition\tname\tclass\n"
+                "M00005\tK00948\tFirst\tTest\n"
+                "M00005\tK00036\tSecond\tTest\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "Duplicate module ID"):
+                build_compiled_module_graphs(dup_mod)
+
+            dup_case = tmp / "dup_case.tsv"
+            dup_case.write_text(
+                "module\tdefinition\tname\tclass\n"
+                "M00005\tK00948\tFirst\tTest\n"
+                "m00005\tK00036\tSecond\tTest\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "Duplicate module ID"):
+                validate_modules_table(dup_case)
+
+            padded_mod = tmp / "padded_mod.tsv"
+            padded_mod.write_text(
+                "module\tdefinition\tname\tclass\n"
+                " M00005 \tK00948\tPadded\tTest\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "leading/trailing whitespace"):
+                validate_modules_table(padded_mod)
+
 
 @unittest.skipUnless(all(find_spec(dep) for dep in EBI_DEPS), "EBI pathway dependencies required")
 class TestEbiProfileEndToEnd(unittest.TestCase):
@@ -268,6 +336,7 @@ class TestEbiProfileEndToEnd(unittest.TestCase):
             manifest["database/modules_table.tsv"] = _md5_file(dst_tsv)
 
         (idx_dir / "config.json").write_text(json.dumps(config, indent=2), encoding="utf-8")
+        manifest["config.json"] = _md5_file(idx_dir / "config.json")
         (idx_dir / "md5hashes.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
         return idx_dir
 

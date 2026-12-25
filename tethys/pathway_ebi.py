@@ -4,7 +4,9 @@
 Parses plain-text KEGG module definitions (``modules_table.tsv``) using
 ``kegg-pathways-completeness``'s own ``GraphsGenerator.recursive_parsing`` and
 ``load_modules_kos`` helpers, then evaluates per-genome / per-cluster module
-completeness via exact O(V + E) topological DAG dynamic programming.
+completeness via topological DAG dynamic programming (O(V + E) for constant-
+total-weight DAGs such as all packaged EBI 1.4.4 definitions, with a state-
+tracking fallback for custom graphs having unequal path weights).
 
 Scoring semantics match EMBL-EBI ``kegg-pathways-completeness==1.4.4``:
 - Sequential steps (space) and multi-subunit complexes (``+``) split weight
@@ -137,7 +139,13 @@ def validate_modules_table(tsv_path: str | Path) -> list[tuple[str, str, str, st
             f"Pathway modules table must contain a header and at least one module row: {path}"
         )
 
-    header = lines[0].split("\t")
+    header = [col.strip() for col in lines[0].split("\t")]
+    if len(header) != len(set(header)):
+        seen_cols: set[str] = set()
+        dup_cols = sorted({col for col in header if col in seen_cols or seen_cols.add(col)})
+        raise ValueError(
+            f"Pathway modules table ({path}) contains duplicate header columns: {dup_cols}"
+        )
     if "module" not in header or "definition" not in header:
         raise ValueError(
             f"Pathway modules table ({path}) must have 'module' and 'definition' columns; "
@@ -149,6 +157,7 @@ def validate_modules_table(tsv_path: str | Path) -> list[tuple[str, str, str, st
     cls_idx = header.index("class") if "class" in header else None
 
     rows: list[tuple[str, str, str, str]] = []
+    seen_modules: set[str] = set()
     for line_no, line in enumerate(lines[1:], start=2):
         fields = line.split("\t")
         if len(fields) <= max(mod_idx, def_idx):
@@ -156,12 +165,23 @@ def validate_modules_table(tsv_path: str | Path) -> list[tuple[str, str, str, st
                 f"Malformed row at line {line_no} in {path}: expected at least "
                 f"{max(mod_idx, def_idx) + 1} columns, got {len(fields)}"
             )
-        module = fields[mod_idx].strip()
+        raw_module = fields[mod_idx]
+        module = raw_module.strip()
         definition = fields[def_idx].strip()
         if not module or not definition:
             raise ValueError(
                 f"Empty module or definition at line {line_no} in {path}"
             )
+        if raw_module != module:
+            raise ValueError(
+                f"Module ID has leading/trailing whitespace at line {line_no} in {path}: {raw_module!r}"
+            )
+        norm_module = module.upper()
+        if norm_module in seen_modules:
+            raise ValueError(
+                f"Duplicate module ID '{module}' at line {line_no} in {path}"
+            )
+        seen_modules.add(norm_module)
         name = (
             fields[name_idx].strip()
             if name_idx is not None and len(fields) > name_idx
@@ -297,7 +317,13 @@ def build_compiled_module_graphs(tsv_path: str | Path) -> CompiledPathwayDatabas
 def score_module_completeness(
     spec: CompiledModuleGraph, present_kos: set[str] | frozenset[str]
 ) -> float:
-    """Compute normalized module completeness in ``[0.0, 1.0]`` via exact O(V + E) DP."""
+    """Compute normalized module completeness in ``[0.0, 1.0]``.
+
+    Runs in O(V + E) time for constant-total-weight DAGs (all packaged EBI 1.4.4
+    module definitions). Custom graphs with unequal path weights use a state-tracking
+    fallback whose runtime scales with the number of distinct reachable accumulated
+    path weights (denominators rounded to 12 decimal places).
+    """
     if not present_kos:
         return 0.0
 

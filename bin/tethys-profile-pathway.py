@@ -1,4 +1,11 @@
 #!/usr/bin/env python
+# Portions adapted from Leviathan, commit ecb9f2c (July 21, 2025).
+# Copyright 2025 Josh L. Espinoza.
+# Licensed under the Apache License, Version 2.0.
+#
+# Modified by the tethys-nf contributors for Nextflow integration,
+# EMBL-EBI pathway scoring, input/integrity validation, and profiling correctness.
+# See LICENSE and NOTICE.
 import sys,os, argparse, warnings, subprocess, glob, shutil, logging
 from pathlib import Path
 from collections import defaultdict
@@ -20,6 +27,7 @@ from tethys.index import(
     check_salmon_index,
     verify_file_sha256,
     verify_index_integrity,
+    write_sample_provenance,
 )
 from tethys.pathway_ebi import (
     EBI_ENGINE_NAME,
@@ -86,6 +94,7 @@ def main(args=None):
     parser_io.add_argument("-o","--project_directory", type=str, default="tethys_output/profiling/pathway")
     parser_io.add_argument("-d","--index_directory", type=str, required=True)
     parser_io.add_argument("--index_manifest_sha256", type=str, default=None, help="Optional expected 64-hex SHA-256 digest of index/md5hashes.json verified before loading pickles")
+    parser_io.add_argument("--write_provenance", action="store_true", help="Write run_provenance.json into sample output directory for cross-run merge verification")
     parser_io.add_argument("-f","--output_format", type=str, choices={"tsv", "parquet"}, default="parquet")
 
     parser_utility = parser.add_argument_group('Utility arguments')
@@ -202,7 +211,7 @@ def main(args=None):
     else:
         logger.warning("No pathways available in index; pathway abundances/coverage will be omitted")
 
-    required_artifacts = ["database/gene_to_data.pkl.gz", "database/genome_to_data.pkl.gz"]
+    required_artifacts = ["config.json", "database/gene_to_data.pkl.gz", "database/genome_to_data.pkl.gz"]
     if config.get("contains_pathways", False):
         required_artifacts.append(f"database/{MODULES_TABLE_FILENAME}")
     verify_index_integrity(
@@ -341,6 +350,15 @@ def main(args=None):
             path_base = os.path.join(output_directory, "output", f"pathway_abundances.{level}s")
             df_pathway_gc = aggregate_pathway_abundance_and_append_coverage(df_path_gc, feature_to_pathways, coverages_gc, index_names = [f"id_{level}", "id_pathway"])
             _write_pathway_tables(df_pathway_gc, path_base, opts.output_format)
+
+    if opts.write_provenance:
+        write_sample_provenance(
+            os.path.join(output_directory, "output"),
+            opts.index_directory,
+            branch="func",
+            detection_policy="legacy_gt_zero",
+            pathway_engine=config.get("pathway_engine"),
+        )
 
     logger.info(f"Completed pathway profiling: {opts.name}")
     for filepath in glob.glob(os.path.join(output_directory, "output","*")):

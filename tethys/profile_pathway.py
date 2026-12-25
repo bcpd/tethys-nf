@@ -1,5 +1,12 @@
 #!/usr/bin/env python
-import sys, os
+# Portions adapted from Leviathan, commit ecb9f2c (July 21, 2025).
+# Copyright 2025 Josh L. Espinoza.
+# Licensed under the Apache License, Version 2.0.
+#
+# Modified by the tethys-nf contributors for Nextflow integration,
+# EMBL-EBI pathway scoring, input/integrity validation, and profiling correctness.
+# See LICENSE and NOTICE.
+import sys, os, gzip, shutil, subprocess
 from pathlib import Path
 from collections import defaultdict
 from tqdm import tqdm
@@ -52,14 +59,70 @@ def metric_column(df, data_type, metric):
     return metric
 
 def run_salmon_quant(logger, log_directory, salmon_executable, samtools_executable, n_jobs, output_directory, index_directory, forward_reads, reverse_reads, minimum_score_fraction, include_mappings, alignment_format, salmon_gzip, salmon_quant_options):
-    args = dict(command=[salmon_executable,'quant','--meta','--libType','A','--threads',n_jobs,'--minScoreFraction',minimum_score_fraction,'--index',os.path.join(index_directory,'salmon_index'),'-1',forward_reads,'-2',reverse_reads,'--writeUnmappedNames', salmon_quant_options if salmon_quant_options else '', '--output', output_directory], name='salmon_quant', validate_input_filepaths=[forward_reads, reverse_reads], validate_output_filepaths=[os.path.join(output_directory,'quant.sf.gz') if salmon_gzip else os.path.join(output_directory,'quant.sf')])
+    quant_sf = os.path.join(output_directory, 'quant.sf')
+    mapped_sam = os.path.join(output_directory, 'mapped.sam')
+    cmd_parts = [
+        salmon_executable, 'quant', '--meta', '--libType', 'A',
+        '--threads', n_jobs, '--minScoreFraction', minimum_score_fraction,
+        '--index', os.path.join(index_directory, 'salmon_index'),
+        '-1', forward_reads, '-2', reverse_reads,
+        '--writeUnmappedNames',
+    ]
+    if salmon_quant_options and str(salmon_quant_options).strip():
+        cmd_parts.append(str(salmon_quant_options).strip())
+    cmd_parts += ['--output', output_directory]
+
+    validate_outputs = [quant_sf]
     if include_mappings:
-        if alignment_format=='sam': args['command'] += ['--writeMappings','>',os.path.join(output_directory,'mapped.sam')]; args['validate_output_filepaths'].append(os.path.join(output_directory,'mapped.sam'))
-        elif alignment_format=='bam': args['command'] += ['--writeMappings','|',samtools_executable,'view','-b','-h','-o',os.path.join(output_directory,'mapped.bam')]; args['validate_output_filepaths'].append(os.path.join(output_directory,'mapped.bam'))
-        elif alignment_format=='sorted.bam': args['command'] += ['--writeMappings','|',samtools_executable,'view','-b','-h','|',samtools_executable,'sort','-@',n_jobs,'-o',os.path.join(output_directory,'mapped.sorted.bam'),'-']; args['validate_output_filepaths'].append(os.path.join(output_directory,'mapped.sorted.bam'))
-    args['command'] += ['&&','rm','-v',os.path.join(output_directory,'aux_info','unmapped_names.txt')]
-    if salmon_gzip: args['command'] += ['&&','gzip', os.path.join(output_directory,'quant.sf')]
-    cmd = RunShellCommand(**args); logger.info(f"[{cmd.name}] running command: {cmd.command}"); cmd.run(); logger.info(f"[{cmd.name}] duration: {cmd.duration_}"); logger.info(f"[{cmd.name}] peak memory: {format_bytes(cmd.peak_memory_)}"); cmd.dump(log_directory); cmd.check_status(); return cmd
+        # Write SAM directly via stdout redirection (no shell pipe) so Salmon's exit code is never masked
+        cmd_parts += ['--writeMappings', '>', mapped_sam]
+        validate_outputs.append(mapped_sam)
+
+    cmd = RunShellCommand(
+        command=cmd_parts,
+        name='salmon_quant',
+        validate_input_filepaths=[forward_reads, reverse_reads],
+        validate_output_filepaths=validate_outputs,
+    )
+    logger.info(f"[{cmd.name}] running command: {cmd.command}")
+    cmd.run()
+    logger.info(f"[{cmd.name}] duration: {cmd.duration_}")
+    logger.info(f"[{cmd.name}] peak memory: {format_bytes(cmd.peak_memory_)}")
+    cmd.dump(log_directory)
+    cmd.check_status()
+
+    unmapped_path = os.path.join(output_directory, 'aux_info', 'unmapped_names.txt')
+    if os.path.exists(unmapped_path):
+        os.remove(unmapped_path)
+
+    if salmon_gzip:
+        with open(quant_sf, 'rb') as src, gzip.open(quant_sf + '.gz', 'wb') as dst:
+            shutil.copyfileobj(src, dst)
+        os.remove(quant_sf)
+
+    if include_mappings:
+        if not os.path.isfile(mapped_sam) or os.path.getsize(mapped_sam) == 0:
+            raise RuntimeError(f"Salmon mapping output missing or empty: {mapped_sam}")
+        if alignment_format == 'bam':
+            mapped_bam = os.path.join(output_directory, 'mapped.bam')
+            subprocess.run([samtools_executable, 'view', '-b', '-h', '-o', mapped_bam, mapped_sam], check=True)
+            if not os.path.isfile(mapped_bam) or os.path.getsize(mapped_bam) == 0:
+                raise RuntimeError(f"samtools BAM output missing or empty: {mapped_bam}")
+            os.remove(mapped_sam)
+        elif alignment_format == 'sorted.bam':
+            tmp_bam = os.path.join(output_directory, 'mapped.unsorted.bam')
+            mapped_sorted = os.path.join(output_directory, 'mapped.sorted.bam')
+            try:
+                subprocess.run([samtools_executable, 'view', '-b', '-h', '-o', tmp_bam, mapped_sam], check=True)
+                subprocess.run([samtools_executable, 'sort', '-@', str(n_jobs), '-o', mapped_sorted, tmp_bam], check=True)
+            finally:
+                if os.path.exists(tmp_bam):
+                    os.remove(tmp_bam)
+            if not os.path.isfile(mapped_sorted) or os.path.getsize(mapped_sorted) == 0:
+                raise RuntimeError(f"samtools sorted BAM output missing or empty: {mapped_sorted}")
+            os.remove(mapped_sam)
+
+    return cmd
 
 def reformat_gene_abundance(df_quant:pd.DataFrame, gene_to_data:dict):
     idx, vals = [], []

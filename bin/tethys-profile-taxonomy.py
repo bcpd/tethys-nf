@@ -1,4 +1,11 @@
 #!/usr/bin/env python
+# Portions adapted from Leviathan, commit ecb9f2c (July 21, 2025).
+# Copyright 2025 Josh L. Espinoza.
+# Licensed under the Apache License, Version 2.0.
+#
+# Modified by the tethys-nf contributors for Nextflow integration,
+# EMBL-EBI pathway scoring, input/integrity validation, and profiling correctness.
+# See LICENSE and NOTICE.
 import sys,os, argparse, warnings, subprocess, glob, shutil, logging
 from collections import defaultdict
 import pandas as pd
@@ -19,6 +26,7 @@ from pyexeggutor import (
 
 from tethys.index import (
     verify_index_integrity,
+    write_sample_provenance,
 )
 from tethys.profile_taxonomy import(
     check_genome_database,
@@ -47,6 +55,7 @@ def main(args=None):
     parser_io.add_argument("-o","--project_directory", type=str, default="tethys_output/profiling/taxonomy", help = "path/to/project_directory")
     parser_io.add_argument("-d","--index_directory", type=str, required=True, help = "path/to/index_directory/")
     parser_io.add_argument("--index_manifest_sha256", type=str, default=None, help="Optional expected 64-hex SHA-256 digest of index/md5hashes.json verified before loading pickles")
+    parser_io.add_argument("--write_provenance", action="store_true", help="Write run_provenance.json into sample output directory for cross-run merge verification")
     parser_io.add_argument("-f","--output_format", type=str, choices={"tsv", "parquet"}, default="parquet", help = "Output format [Default: parquet]")
 
     parser_utility = parser.add_argument_group('Utility arguments')
@@ -136,7 +145,7 @@ def main(args=None):
     )
     verify_index_integrity(
         opts.index_directory,
-        ["database/genome_to_data.pkl.gz"],
+        ["config.json", "database/genome_to_data.pkl.gz"],
         expected_manifest_sha256=opts.index_manifest_sha256,
     )
 
@@ -250,6 +259,14 @@ def main(args=None):
                 genomecluster_to_abundance.to_parquet(genomecluster_abundance_filepath, index=True)
             else:
                 genomecluster_to_abundance.to_csv(genomecluster_abundance_filepath, sep="\t")
+
+    if opts.write_provenance:
+        write_sample_provenance(
+            os.path.join(output_directory, "output"),
+            opts.index_directory,
+            branch="tax",
+            detection_policy="legacy_gt_zero",
+        )
 
     logger.info(f"Completed taxonomic profiling: {opts.name}")
     for filepath in glob.glob(os.path.join(output_directory, "output","*")):

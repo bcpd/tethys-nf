@@ -1,4 +1,11 @@
 #!/usr/bin/env python
+# Portions adapted from Leviathan, commit ecb9f2c (July 21, 2025).
+# Copyright 2025 Josh L. Espinoza.
+# Licensed under the Apache License, Version 2.0.
+#
+# Modified by the tethys-nf contributors for Nextflow integration,
+# EMBL-EBI pathway scoring, input/integrity validation, and profiling correctness.
+# See LICENSE and NOTICE.
 import ast, hashlib, json, re, sys, os, argparse, warnings, subprocess
 from collections import defaultdict
 from pathlib import Path
@@ -65,13 +72,87 @@ def verify_file_sha256(path: str | Path, expected_sha256: str, label: str = "fil
     return actual
 
 
+def build_index_md5_manifest(index_directory: str | Path) -> dict[str, str]:
+    """Compute canonical POSIX index-relative MD5 digests, excluding md5hashes.json itself."""
+    root = Path(index_directory)
+    if not root.is_dir():
+        raise FileNotFoundError(f"Index directory not found: {root}")
+    manifest: dict[str, str] = {}
+    for path in sorted(root.rglob("*")):
+        if not path.is_file():
+            continue
+        rel = path.relative_to(root).as_posix()
+        if rel == "md5hashes.json":
+            continue
+        manifest[rel] = md5_file(path)
+    return manifest
+
+
+def normalize_index_manifest(manifest: dict[str, str]) -> dict[str, str]:
+    """Normalize index manifest keys to canonical index-relative POSIX paths.
+
+    Accepts canonical keys (e.g. 'database/gene_to_data.pkl.gz', 'config.json')
+    and unambiguously prefixed legacy keys produced by older directory-prefix writers
+    (e.g. 'build/tethys/index/database/gene_to_data.pkl.gz'). Rejects conflicting
+    duplicate normalized keys with differing digests.
+    """
+    normalized: dict[str, str] = {}
+    known_roots = ("database/", "salmon_index/", "logs/", "tmp/")
+    for raw_key, raw_digest in manifest.items():
+        key = str(raw_key).replace("\\", "/").lstrip("./")
+        digest = str(raw_digest).strip().lower()
+        canonical = key
+        if key != "config.json" and not any(key.startswith(prefix) for prefix in known_roots):
+            if key.endswith("/config.json"):
+                canonical = "config.json"
+            else:
+                for prefix in known_roots:
+                    marker = f"/{prefix}"
+                    idx = key.rfind(marker)
+                    if idx != -1:
+                        canonical = key[idx + 1 :]
+                        break
+        if canonical in normalized and normalized[canonical] != digest:
+            raise ValueError(
+                f"Conflicting manifest entries normalized to '{canonical}': "
+                f"{normalized[canonical]} vs {digest}"
+            )
+        normalized[canonical] = digest
+    return normalized
+
+
+def write_sample_provenance(
+    output_dir: str | Path,
+    index_directory: str | Path,
+    *,
+    branch: str,
+    detection_policy: str = "legacy_gt_zero",
+    pathway_engine: str | None = None,
+) -> Path | None:
+    """Emit per-sample run_provenance.json referencing the index manifest SHA-256."""
+    manifest_path = Path(index_directory) / "md5hashes.json"
+    if not manifest_path.is_file():
+        return None
+    payload = {
+        "schema_version": 1,
+        "branch": branch,
+        "index_sha256": sha256_file(manifest_path),
+        "detection_policy": detection_policy,
+    }
+    if pathway_engine:
+        payload["pathway_engine"] = pathway_engine
+    out_path = Path(output_dir) / "run_provenance.json"
+    out_path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    return out_path
+
+
 def verify_index_integrity(
     index_directory: str | Path,
     required_relpaths: list[str],
     *,
     expected_manifest_sha256: str | None = None,
 ) -> None:
-    """Verify index manifest and pickle digests BEFORE any pickle.load() call."""
+    """Verify index manifest and artifact digests BEFORE any pickle.load() call."""
     root = Path(index_directory)
     manifest_path = root / "md5hashes.json"
 
@@ -87,24 +168,23 @@ def verify_index_integrity(
         parsed = json.loads(manifest_path.read_text(encoding="utf-8"))
         if not isinstance(parsed, dict):
             raise ValueError(f"Malformed index manifest (expected JSON object): {manifest_path}")
-        manifest = {str(k): str(v) for k, v in parsed.items()}
+        manifest = normalize_index_manifest({str(k): str(v) for k, v in parsed.items()})
 
     for rel in required_relpaths:
-        target = root / rel
+        canonical_rel = str(rel).replace("\\", "/").lstrip("./")
+        target = root / canonical_rel
         if not target.is_file():
             raise FileNotFoundError(f"Missing required index artifact: {target}")
         if manifest is not None:
-            expected_md5 = manifest.get(rel)
+            expected_md5 = manifest.get(canonical_rel)
             if expected_md5 is None:
-                if expected_manifest_sha256 is not None:
-                    raise ValueError(
-                        f"Index manifest {manifest_path} is missing digest entry for '{rel}'"
-                    )
-                continue
+                raise ValueError(
+                    f"Index manifest {manifest_path} is missing required digest entry for '{canonical_rel}'"
+                )
             actual_md5 = md5_file(target)
             if actual_md5.lower() != expected_md5.strip().lower():
                 raise ValueError(
-                    f"MD5 mismatch for index artifact '{rel}' ({target}): "
+                    f"MD5 mismatch for index artifact '{canonical_rel}' ({target}): "
                     f"expected {expected_md5.strip().lower()}, got {actual_md5.lower()}"
                 )
 
@@ -200,22 +280,34 @@ def process_genomic_databases_and_check_inputs(fasta, feature_mapping, genomes, 
     config["timestamp"] = get_timestamp()
     return config, gene_to_data, genome_to_data
 
-def update_genome_database_with_fasta_filepaths_and_check_inputs(index_directory, genomes, logger, config):
+def update_genome_database_with_fasta_filepaths_and_check_inputs(index_directory, genomes, logger, config, *, enforce_genome_match: bool = True):
     gene_to_data = read_pickle(os.path.join(index_directory, "database", "gene_to_data.pkl.gz"))
     genome_to_data = read_pickle(os.path.join(index_directory, "database", "genome_to_data.pkl.gz"))
     genomes_from_feature_mapping = set(genome_to_data.keys())
     genomes_with_filepaths = set()
+    updated_filepaths = {}
     with open_file_reader(genomes) as f:
         for line in tqdm(f, f"Loading genomes: {genomes}"):
             line = line.strip()
             if line:
                 id_genome, filepath = line.split("\t")
-                genome_to_data[id_genome]["filepath"] = filepath
+                updated_filepaths[id_genome] = filepath
                 genomes_with_filepaths.add(id_genome)
     if genomes_from_feature_mapping != genomes_with_filepaths:
-        A_exclusive = genomes_from_feature_mapping - genomes_with_filepaths
-        B_exclusive = genomes_with_filepaths - genomes_from_feature_mapping
-        logger.warn(f"--feature_mapping and --genomes genome sets are different (A_exclusive={len(A_exclusive)}, B_exclusive={len(B_exclusive)})")
+        A_exclusive = sorted(genomes_from_feature_mapping - genomes_with_filepaths)
+        B_exclusive = sorted(genomes_with_filepaths - genomes_from_feature_mapping)
+        msg = (
+            f"--feature_mapping and --genomes genome sets differ "
+            f"(index_only={len(A_exclusive)}, genomes_only={len(B_exclusive)})"
+        )
+        if enforce_genome_match:
+            logger.critical(msg)
+            raise ValueError(msg)
+        logger.warning(msg)
+    for id_genome, filepath in updated_filepaths.items():
+        if id_genome not in genome_to_data:
+            genome_to_data[id_genome] = {"id_genome_cluster": None}
+        genome_to_data[id_genome]["filepath"] = filepath
     config["contains_genome_filepaths"] = True
     config["timestamp"] = get_timestamp()
     return config, gene_to_data, genome_to_data

@@ -282,8 +282,11 @@ def verify_smoke_outputs(outdir: Path, expected_samples: list[str]) -> None:
             )
 
     with xr.open_dataset(artifacts / "taxonomic_abundance.genomes.nc", engine="h5netcdf") as ds_tax:
-        tax_sum = float(np.nansum(ds_tax["taxonomic_abundances"].values))
-        assert tax_sum > 0.0, f"Expected positive taxonomic abundance, got {tax_sum}"
+        for sid in expected_samples:
+            sample_tax_sum = float(np.nansum(ds_tax["taxonomic_abundances"].sel(samples=sid).values))
+            assert sample_tax_sum > 0.0, (
+                f"Expected positive taxonomic abundance for sample '{sid}', got {sample_tax_sum}"
+            )
 
     with xr.open_dataset(artifacts / "feature.genome_clusters.nc", engine="h5netcdf", mask_and_scale=False) as ds_feat:
         assert ds_feat["prevalence"].dtype == np.int32, ds_feat["prevalence"].dtype
@@ -293,8 +296,11 @@ def verify_smoke_outputs(outdir: Path, expected_samples: list[str]) -> None:
 
     with xr.open_dataset(artifacts / "pathway.genome_clusters.nc", engine="h5netcdf") as ds_pw:
         assert "M00008" in ds_pw.coords["pathways"].values.tolist()
-        cov_vals = ds_pw["coverage"].sel(pathways="M00008").values
-        assert float(np.nanmax(cov_vals)) == 1.0, f"Expected M00008 coverage 1.0, got {cov_vals}"
+        for sid in expected_samples:
+            cov_vals = ds_pw["coverage"].sel(samples=sid, pathways="M00008").values
+            assert float(np.nanmax(cov_vals)) == 1.0, (
+                f"Expected M00008 coverage 1.0 for sample '{sid}', got {cov_vals}"
+            )
 
     # Verify default --salmon_include_mappings false emits no mapped.sam in published func outputs
     for sid in expected_samples:

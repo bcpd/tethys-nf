@@ -20,6 +20,7 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=aws_cli /opt/aws-cli /opt/aws-cli
 RUN ln -s /opt/aws-cli/v2/current/bin/aws /usr/local/bin/aws && aws --version
+COPY LICENSE NOTICE /opt/tethys/
 COPY bin/*.py /opt/tethys/bin/
 COPY tethys/*.py /opt/tethys/tethys/
 RUN mkdir -p /opt/tethys/inventory \

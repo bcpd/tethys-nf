@@ -10,23 +10,34 @@ Third-Party Software Attributions and Data Licensing Notices
    `tethys/profile_pathway.py`, `tethys/profile_taxonomy.py`, `tethys/utils.py`,
    `bin/tethys-index.py`, `bin/tethys-merge.py`, `bin/tethys-profile-pathway.py`,
    `bin/tethys-profile-taxonomy.py`, `bin/tethys-info.py`, `bin/tethys-preprocess.py`)
-   were adapted from `jolespin/leviathan` (Josh L. Espinoza) as distributed under
-   the Apache License, Version 2.0 (commit `ecb9f2c`, July 21, 2025), and have
-   since been modified for Nextflow DSL2 orchestration, EMBL-EBI pathway scoring,
-   input/digest verification, and numerical/empty-result correctness.
+   were adapted from `jolespin/leviathan`
+   (https://github.com/jolespin/leviathan/tree/ecb9f2c, commit `ecb9f2c`,
+   July 21, 2025), distributed under the Apache License, Version 2.0:
+
+     Copyright 2025 Josh L. Espinoza
+
+   These files have been modified by the `tethys-nf` contributors for Nextflow
+   DSL2 orchestration, EMBL-EBI pathway scoring, input/integrity validation,
+   and numerical/empty-result correctness. Each adapted source file carries an
+   Apache-2.0 modification header; users should retain `LICENSE` and `NOTICE`
+   in redistributed copies and container images.
 
    Note: Later revisions of upstream `jolespin/leviathan` adopted a different
-   license. Modifications in `tethys-nf` are derived strictly from the
-   Apache-2.0-licensed July 2025 revision; users should retain this attribution
-   notice in redistributed copies.
+   license; `tethys-nf` retains attribution to the Apache-2.0 July 2025
+   snapshot (`ecb9f2c`).
 
 2. EMBL-EBI kegg-pathways-completeness (Apache License 2.0)
    Pathway module graph construction (`GraphsGenerator.recursive_parsing`) and
    plain-text module KO parsing (`load_modules_kos`) use
    `EBI-Metagenomics/kegg-pathways-completeness-tool`
-   (`kegg-pathways-completeness==1.4.4`, Copyright 2026 EMBL - European
+   (https://github.com/EBI-Metagenomics/kegg-pathways-completeness-tool,
+   release `kegg-pathways-completeness==1.4.4`, Copyright 2026 EMBL - European
    Bioinformatics Institute, licensed under the Apache License, Version 2.0:
    http://www.apache.org/licenses/LICENSE-2.0).
+
+   `tethys-nf` replaces upstream path enumeration (`give_completeness`) with a
+   topological DAG dynamic program in `tethys/pathway_ebi.py` while aiming to
+   preserve `kegg-pathways-completeness==1.4.4` scoring semantics.
 
 3. KEGG Database & KOfam Data Rights (Kanehisa Laboratories)
    Open-source software licenses (Apache-2.0) cover `tethys-nf` and EMBL-EBI
@@ -34,9 +45,17 @@ Third-Party Software Attributions and Data Licensing Notices
    rights to Kanehisa Laboratories' KEGG module definitions (`modules_table.tsv`)
    or KOfam HMM profiles.
    - End users are responsible for complying with KEGG licensing terms
-     (https://www.kegg.jp/kegg/legal.html) for academic or commercial use.
-   - `tethys-nf` does not redistribute KEGG definitions or KOfam databases in
-     public repository assets, public indexes, or public container images.
+     (https://www.kegg.jp/kegg/legal.html and https://www.kegg.jp/kegg/download/)
+     for academic or commercial use.
+   - No KEGG database files or KOfam HMMs are committed in this source
+     repository. However, the installed `kegg-pathways-completeness==1.4.4`
+     Python dependency bundles pathway-definition resources (`modules_table.tsv`
+     and `graphs.pkl`). Locally built runtime container images (such as images
+     built from `docker/Dockerfile.tethys`) therefore contain KEGG-derived data,
+     and generated pathway-enabled indexes copy the selected module-definition
+     table into `index/database/modules_table.tsv`. Verify applicable KEGG
+     permissions before distributing container images, indexes, or
+     database-derived artifacts outside authorized environments.
 
 4. Other Runtime Bioinformatics Dependencies
    `tethys-nf` orchestrates third-party tools installed via Bioconda/conda-forge

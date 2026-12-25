@@ -12,7 +12,9 @@ This guide walks through running `tethys-nf` on AWS in five steps:
 
 ## Before You Start
 
-### Current AWS Batch limits (v1)
+> **Important — Legacy `v1.0.0` Release Contract:** `-profile awsbatch` has **not** yet been migrated to the `v1.1` EMBL-EBI plain-text pathway engine (`modules_table.tsv`) or `v1.1` build features (`eggnog`, protein clustering, MGnify, GTDB pre-filtering). To run on AWS Batch with a legacy `database.pkl.gz` pathway archive, you **must** check out the frozen **`v1.0.0`** tag (`git checkout v1.0.0`) and build/use matching frozen `v1.0.0` Docker images. Do **not** build `docker/Dockerfile.tethys` + `docker/Dockerfile.awsbatch` from `main` / `v1.1` and pair those images with a legacy `database.pkl.gz` (the `v1.1` runtime image installs `kegg-pathways-completeness` and rejects legacy pathway pickles).
+
+### Current AWS Batch limits (`v1.0.0` frozen contract)
 - **Supported modes:** `--mode all`, `build`, `profile`, and `merge` using two `linux/amd64` Docker images (`build` and `tethys`).
 - **CheckM2 must be skipped:** Every AWS Batch run currently requires `--skip_checkm2 true` (the pipeline stops before submitting cloud jobs if it is omitted).
 - **No `-stub-run` on AWS:** Nextflow dry runs (`-stub` / `-stub-run`) are blocked upfront so processes without stub sections cannot accidentally launch real cloud jobs.
@@ -112,6 +114,8 @@ BUCKET=$(stack_output DataBucketName)
 ---
 
 ## Step 2 — Build and Upload the Two Pipeline Containers
+
+> Ensure `$CHECKOUT` is checked out at tag `v1.0.0` before building these images so the installed `tethys` image and `/opt/tethys` scripts match the frozen `v1.0.0` `database.pkl.gz` AWS Batch contract. Also note that `docker/Dockerfile.tethys` installs `kegg-pathways-completeness` on `v1.1` (which bundles KEGG-derived files) and `LICENSE`/`NOTICE` are copied into `/opt/tethys/`; keep ECR repositories private.
 
 AWS Batch servers run on `x86_64` (`linux/amd64`) CPUs. Build the two base Docker images for `linux/amd64`, add the thin AWS layer (`docker/Dockerfile.awsbatch`, which adds AWS CLI v2, `ps`, and `/opt/tethys` scripts without changing scientific packages), upload them to AWS container storage (ECR), and save their exact `@sha256` version IDs:
 
