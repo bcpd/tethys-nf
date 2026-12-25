@@ -38,6 +38,7 @@ nextflow run . -profile conda,linux -resume \
   --mode all \
   --genomes_dir examples/mini/genomes \
   --samplesheet examples/mini/samplesheet.csv \
+  --pathway_db packaged \
   --outdir ./results-mini \
   --skip_checkm2 \
   -with-report examples/mini/report.html

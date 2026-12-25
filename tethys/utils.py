@@ -1,4 +1,11 @@
 #!/usr/bin/env python
+# Portions adapted from Leviathan, commit ecb9f2c (July 21, 2025).
+# Copyright 2025 Josh L. Espinoza.
+# Licensed under the Apache License, Version 2.0.
+#
+# Modified by the tethys-nf contributors for Nextflow integration,
+# EMBL-EBI pathway scoring, input/integrity validation, and profiling correctness.
+# See LICENSE and NOTICE.
 from collections import defaultdict
 import ast
 import gzip

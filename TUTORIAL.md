@@ -235,6 +235,7 @@ nextflow run . -profile conda,linux -resume \
   --samplesheet data/human_gut_mock/samplesheet.csv \
   --outdir results-human-mock \
   --kofam_db databases/kofam \
+  --pathway_db packaged \
   --annotation_backend kofamscan \
   --skip_checkm2 \
   --threads 8 \
@@ -250,6 +251,7 @@ nextflow run . -profile docker,linux -resume \
   --samplesheet data/human_gut_mock/samplesheet.csv \
   --outdir results-human-mock \
   --kofam_db databases/kofam \
+  --pathway_db packaged \
   --annotation_backend kofamscan \
   --skip_checkm2 \
   --threads 8 \
