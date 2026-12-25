@@ -95,9 +95,9 @@ def verify_file_sha256(path: str | Path, expected_sha256: str, label: str = "fil
 def build_index_md5_manifest(index_directory: str | Path) -> dict[str, str]:
     """Compute canonical POSIX index-relative MD5 digests for scientific index artifacts.
 
-    Covers config.json, database/**, salmon_index/** (and any other non-hidden
-    scientific files in the index root), while excluding md5hashes.json itself,
-    hidden entries (e.g. staging/backup dirs), and mutable top-level logs/ and tmp/.
+    Covers config.json, database/**, salmon_index/** (including any dot-prefixed
+    files inside scientific subdirectories), while excluding md5hashes.json itself,
+    top-level hidden staging/backup entries, and mutable top-level logs/ and tmp/.
     """
     root = Path(index_directory)
     if not root.is_dir():
@@ -108,7 +108,7 @@ def build_index_md5_manifest(index_directory: str | Path) -> dict[str, str]:
             continue
         rel_path = path.relative_to(root)
         parts = rel_path.parts
-        if any(part.startswith(".") for part in parts):
+        if parts and parts[0].startswith("."):
             continue
         rel = rel_path.as_posix()
         if rel == "md5hashes.json":
@@ -131,10 +131,7 @@ def collect_salmon_index_relpaths(
         for path in sorted(salmon_dir.rglob("*")):
             if not path.is_file():
                 continue
-            rel_path = path.relative_to(root)
-            if any(part.startswith(".") for part in rel_path.parts):
-                continue
-            rels.add(rel_path.as_posix())
+            rels.add(path.relative_to(root).as_posix())
     if manifest is not None:
         for key in manifest:
             if key.startswith("salmon_index/"):

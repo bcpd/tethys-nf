@@ -919,23 +919,24 @@ class ScientificIndexVerificationAndRollbackTests(unittest.TestCase):
             self.assertFalse(salmon_ran_sentinel.exists(), "Salmon must NOT run when salmon_index/seq.bin mismatches")
             seq_bin.write_bytes(orig_seq_bin)
 
-            # 3) Unexpected extra unmanifested file inside salmon_index/ MUST fail
-            extra_bin = relocated / "salmon_index" / "extra.bin"
-            extra_bin.write_bytes(b"rogue")
-            res_extra = subprocess.run(
-                [
-                    sys.executable, str(REPO / "bin" / "tethys-profile-pathway.py"),
-                    "-1", str(r1), "-2", str(r2), "-n", "S1", "-d", str(relocated), "-o", str(tmp / "out_extra"),
-                    "--salmon_executable", str(fake_salmon),
-                    "--index_manifest_sha256", manifest_sha,
-                ],
-                env={**os.environ, "PYTHONPATH": str(REPO)},
-                text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=30,
-            )
-            self.assertNotEqual(res_extra.returncode, 0, res_extra.stdout)
-            self.assertIn("missing required digest entry for 'salmon_index/extra.bin'", res_extra.stdout)
-            self.assertFalse(salmon_ran_sentinel.exists())
-            extra_bin.unlink()
+            # 3) Unexpected extra unmanifested file (ordinary OR dot-prefixed) inside salmon_index/ MUST fail
+            for extra_name in ("extra.bin", ".extra.bin"):
+                extra_bin = relocated / "salmon_index" / extra_name
+                extra_bin.write_bytes(b"rogue")
+                res_extra = subprocess.run(
+                    [
+                        sys.executable, str(REPO / "bin" / "tethys-profile-pathway.py"),
+                        "-1", str(r1), "-2", str(r2), "-n", "S1", "-d", str(relocated), "-o", str(tmp / f"out_{extra_name}"),
+                        "--salmon_executable", str(fake_salmon),
+                        "--index_manifest_sha256", manifest_sha,
+                    ],
+                    env={**os.environ, "PYTHONPATH": str(REPO)},
+                    text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=30,
+                )
+                self.assertNotEqual(res_extra.returncode, 0, res_extra.stdout)
+                self.assertIn(f"missing required digest entry for 'salmon_index/{extra_name}'", res_extra.stdout)
+                self.assertFalse(salmon_ran_sentinel.exists())
+                extra_bin.unlink()
 
             # 4) Removing salmon_index/seq.bin from md5hashes.json + recomputing manifest SHA MUST fail
             stripped = {k: v for k, v in manifest.items() if k != "salmon_index/seq.bin"}
@@ -1184,6 +1185,19 @@ class ScientificIndexVerificationAndRollbackTests(unittest.TestCase):
             self.assertIn("MD5 mismatch", res_seq.stdout)
             self.assertFalse((root / "trace_seq.tsv").exists() and len((root / "trace_seq.tsv").read_text().splitlines()) > 1)
             (idx / "salmon_index" / "seq.bin").write_bytes(orig_seq)
+
+            # 2b) Dot-prefixed unmanifested file inside salmon_index/ also fails Nextflow preflight (0 tasks)
+            hidden_extra = idx / "salmon_index" / ".extra.bin"
+            hidden_extra.write_bytes(b"hidden-rogue")
+            res_hidden = run_nf(
+                "--mode", "profile", "--index_dir", str(idx),
+                "--index_manifest_sha256", manifest_sha,
+                "--samplesheet", str(sheet), "-with-trace", "trace_hidden.tsv",
+            )
+            self.assertNotEqual(res_hidden.returncode, 0, res_hidden.stdout)
+            self.assertIn("missing required digest entry for 'salmon_index/.extra.bin'", res_hidden.stdout)
+            self.assertFalse((root / "trace_hidden.tsv").exists() and len((root / "trace_hidden.tsv").read_text().splitlines()) > 1)
+            hidden_extra.unlink()
 
             # 3) Deleting md5hashes.json on a real-structure index fails Nextflow preflight (0 tasks)
             orig_md5 = (idx / "md5hashes.json").read_bytes()
