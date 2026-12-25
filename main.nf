@@ -426,6 +426,12 @@ def validateAnnotationParams(runMode, cloud) {
   if( !(params.mmseqs_cov_mode in [0, 1, 2]) ) {
     throw new IllegalArgumentException("--mmseqs_cov_mode must be 0, 1, or 2, got ${params.mmseqs_cov_mode}")
   }
+  if( params.threads == null || params.threads < 1 ) {
+    throw new IllegalArgumentException("--threads must be >= 1, got ${params.threads}")
+  }
+  if( params.kofam_cpus != null && params.kofam_cpus < 0 ) {
+    throw new IllegalArgumentException("--kofam_cpus must be >= 0 (0 uses automatic sizing), got ${params.kofam_cpus}")
+  }
   if( params.eggnog_cpus != null && params.eggnog_cpus < 1 ) {
     throw new IllegalArgumentException("--eggnog_cpus must be >= 1, got ${params.eggnog_cpus}")
   }

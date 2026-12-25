@@ -1,17 +1,18 @@
 #!/usr/bin/env python3
 """Reproducible exact-protein-deduplication benchmark harness.
 
-Runs paired alternating cold Nextflow executions comparing:
+Runs paired alternating fresh Nextflow `--mode all` executions comparing:
   Arm A (baseline): --cluster_proteins false
   Arm B (exact):    --cluster_proteins true --protein_clustering_mode exact
 
-For each pair, runs fresh cold Nextflow executions in alternating order
+For each pair, runs fresh Nextflow executions in alternating order
 (A, B, B, A, ...), parses Nextflow `-with-trace` timing/memory telemetry, and
 asserts 100% lossless equivalence on:
   - gene_to_data keys, exact KO sets, and gene-to-genome ownership
-  - retained/excluded genome sets
+  - retained/excluded genome sets and species-cluster genome partitions
   - cds.fasta.gz sequence identity per gene
-  - downstream discrete profiling outputs (feature_prevalence*, pathway coverage)
+  - downstream discrete profiling outputs (feature prevalence, binary prevalence,
+    prevalence ratio, and pathway coverage across genomes and canonicalized clusters)
 """
 
 from __future__ import annotations
@@ -104,6 +105,39 @@ def parse_trace_summary(trace_path: Path) -> dict[str, dict[str, float]]:
     return by_proc
 
 
+def _read_excluded_genomes(outdir: Path) -> set[str]:
+    excl_path = outdir / "build/tethys/preprocess/genomes_excluded.list"
+    if not excl_path.is_file():
+        return set()
+    return {
+        line.strip()
+        for line in excl_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    }
+
+
+def _build_cluster_membership(
+    genome_to_data: dict[str, dict],
+) -> tuple[dict[str, frozenset[str]], list[str]]:
+    """Map each genome_cluster ID to its frozenset of member genome IDs."""
+    by_cluster: dict[str, set[str]] = {}
+    errors: list[str] = []
+    for gid, meta in genome_to_data.items():
+        cid = meta.get("id_genome_cluster") if isinstance(meta, dict) else None
+        if not cid:
+            continue
+        by_cluster.setdefault(str(cid), set()).add(str(gid))
+    frozen = {cid: frozenset(members) for cid, members in by_cluster.items()}
+    seen_sets: dict[frozenset[str], str] = {}
+    for cid, members in frozen.items():
+        if members in seen_sets:
+            errors.append(
+                f"Ambiguous duplicate cluster membership for {cid} and {seen_sets[members]}"
+            )
+        seen_sets[members] = cid
+    return frozen, errors
+
+
 def verify_lossless_equivalence(dir_a: Path, dir_b: Path) -> list[str]:
     """Compare Arm A (unclustered) vs Arm B (exact) and return list of discrepancies."""
     diffs: list[str] = []
@@ -128,13 +162,38 @@ def verify_lossless_equivalence(dir_a: Path, dir_b: Path) -> list[str]:
                 diffs.append(f"Genome ownership mismatch for gene {gid}")
                 break
 
-    # 2. Retained/excluded genome sets
+    # 2. Retained/excluded genome sets and species-cluster membership partition
     with gzip.open(dir_a / "build/tethys/index/database/genome_to_data.pkl.gz", "rb") as fh:
         gen_a = pickle.load(fh)
     with gzip.open(dir_b / "build/tethys/index/database/genome_to_data.pkl.gz", "rb") as fh:
         gen_b = pickle.load(fh)
     if set(gen_a.keys()) != set(gen_b.keys()):
         diffs.append(f"Retained genome sets differ: {set(gen_a) ^ set(gen_b)}")
+
+    excl_a = _read_excluded_genomes(dir_a)
+    excl_b = _read_excluded_genomes(dir_b)
+    if excl_a != excl_b:
+        diffs.append(
+            f"Excluded genome lists differ: A-B={sorted(excl_a - excl_b)}, B-A={sorted(excl_b - excl_a)}"
+        )
+
+    clusters_a, errs_a = _build_cluster_membership(gen_a)
+    clusters_b, errs_b = _build_cluster_membership(gen_b)
+    diffs.extend(errs_a)
+    diffs.extend(errs_b)
+    cluster_a_to_b: dict[str, str] | None = None
+    if not errs_a and not errs_b:
+        members_to_b = {members: cid_b for cid_b, members in clusters_b.items()}
+        if set(clusters_a.values()) != set(clusters_b.values()):
+            diffs.append(
+                f"Species-cluster genome partitions differ between arms "
+                f"(A has {len(clusters_a)} clusters, B has {len(clusters_b)} clusters)"
+            )
+        else:
+            cluster_a_to_b = {
+                cid_a: members_to_b[members]
+                for cid_a, members in clusters_a.items()
+            }
 
     # 3. cds.fasta.gz exact sequence identity per gene
     cds_a = _read_fasta_dict(dir_a / "build/tethys/preprocess/cds.fasta.gz")
@@ -145,7 +204,7 @@ def verify_lossless_equivalence(dir_a: Path, dir_b: Path) -> list[str]:
     # 4. Discrete downstream profiling artifacts (exact equality on aligned coordinates)
     discrete_checks = [
         ("feature.genomes.nc", ["prevalence", "prevalence-binary"]),
-        ("feature.genome_clusters.nc", ["prevalence", "prevalence-binary"]),
+        ("feature.genome_clusters.nc", ["prevalence", "prevalence-binary", "prevalence-ratio"]),
         ("pathway.genomes.nc", ["coverage"]),
         ("pathway.genome_clusters.nc", ["coverage"]),
     ]
@@ -158,24 +217,65 @@ def verify_lossless_equivalence(dir_a: Path, dir_b: Path) -> list[str]:
         with xr.open_dataset(pa, engine="h5netcdf", mask_and_scale=False) as dsa, xr.open_dataset(
             pb, engine="h5netcdf", mask_and_scale=False
         ) as dsb:
+            if set(dsa.dims) != set(dsb.dims):
+                diffs.append(f"{nc_name}: dimension names differ ({set(dsa.dims)} vs {set(dsb.dims)})")
+                continue
+
+            coord_ok = True
+            sel: dict[str, object] = {}
             for dim in dsa.dims:
+                vals_a = dsa.coords[dim].values.tolist()
+                vals_b = dsb.coords[dim].values.tolist()
                 if dim == "genome_clusters":
-                    # PSLC-##### labels can permute; compare sorted value distributions instead if >1 cluster
                     if dsa.sizes[dim] != dsb.sizes[dim]:
-                        diffs.append(f"{nc_name}: cluster count differs ({dsa.sizes[dim]} vs {dsb.sizes[dim]})")
+                        diffs.append(
+                            f"{nc_name}: cluster count differs ({dsa.sizes[dim]} vs {dsb.sizes[dim]})"
+                        )
+                        coord_ok = False
+                        continue
+                    if cluster_a_to_b is None:
+                        diffs.append(
+                            f"{nc_name}: cannot canonicalize genome_clusters due to invalid or mismatched cluster partition"
+                        )
+                        coord_ok = False
+                        continue
+                    unknown_a = [c for c in vals_a if c not in cluster_a_to_b]
+                    if unknown_a:
+                        diffs.append(
+                            f"{nc_name}: cluster IDs in Arm A missing from genome_to_data: {unknown_a}"
+                        )
+                        coord_ok = False
+                        continue
+                    mapped_b = [cluster_a_to_b[c] for c in vals_a]
+                    if set(mapped_b) != set(vals_b):
+                        diffs.append(
+                            f"{nc_name}: canonicalized cluster coordinate set mismatch "
+                            f"(expected {sorted(set(mapped_b))}, got {sorted(set(vals_b))})"
+                        )
+                        coord_ok = False
+                        continue
+                    sel[dim] = mapped_b
+                else:
+                    if set(vals_a) != set(vals_b):
+                        diffs.append(f"{nc_name}: coord set mismatch on {dim}")
+                        coord_ok = False
+                        continue
+                    sel[dim] = dsa.coords[dim].values
+
+            if not coord_ok:
+                continue
+
+            dsb_al = dsb.sel(sel)
+            for var in var_names:
+                if var not in dsa or var not in dsb_al:
+                    diffs.append(
+                        f"{nc_name}: missing variable '{var}' (A={var in dsa}, B={var in dsb_al})"
+                    )
                     continue
-                if set(dsa.coords[dim].values.tolist()) != set(dsb.coords[dim].values.tolist()):
-                    diffs.append(f"{nc_name}: coord set mismatch on {dim}")
-            if "genome_clusters" not in dsa.dims or set(dsa.coords["genome_clusters"].values.tolist()) == set(
-                dsb.coords["genome_clusters"].values.tolist()
-            ):
-                sel = {d: dsa.coords[d].values for d in dsa.dims}
-                dsb_al = dsb.sel(sel)
-                for var in var_names:
-                    va = dsa[var].values
-                    vb = dsb_al[var].transpose(*dsa[var].dims).values
-                    if not np.array_equal(va, vb, equal_nan=True):
-                        diffs.append(f"{nc_name}[{var}]: discrete values differ between unclustered and exact")
+                va = dsa[var].values
+                vb = dsb_al[var].transpose(*dsa[var].dims).values
+                if not np.array_equal(va, vb, equal_nan=True):
+                    diffs.append(f"{nc_name}[{var}]: discrete values differ between unclustered and exact")
 
     return diffs
 
@@ -263,17 +363,17 @@ def format_markdown_report(summary: dict) -> str:
     lines = [
         "# Exact-Protein-Deduplication Benchmark Report",
         "",
-        f"- **Pairs run (alternating cold runs):** `{summary['pairs']}`",
+        f"- **Pairs run (alternating fresh `--mode all` workflow executions):** `{summary['pairs']}`",
         f"- **Profile:** `{summary['profile']}` | **Threads:** `{summary['threads']}` | **KOfam CPUs:** `{summary['kofam_cpus']}`",
         f"- **Lossless equivalence across all pairs:** `{'PASS' if summary['lossless_all_pass'] else 'FAIL'}`",
-        f"- **Median wall time (unclustered):** `{summary['median_unclustered_s']:.2f} s`",
-        f"- **Median wall time (exact dedup):** `{summary['median_exact_s']:.2f} s`",
-        f"- **Median paired wall-time ratio (exact / unclustered):** `{summary['median_ratio']:.3f}` "
+        f"- **Median end-to-end wall time (unclustered):** `{summary['median_unclustered_s']:.2f} s`",
+        f"- **Median end-to-end wall time (exact dedup):** `{summary['median_exact_s']:.2f} s`",
+        f"- **Median paired end-to-end wall-time ratio (exact / unclustered):** `{summary['median_ratio']:.3f}` "
         f"(speedup: `{summary['median_speedup']:.2f}x`)",
         "",
         "## Per-Pair Results",
         "",
-        "| Pair | Order | Unclustered wall (s) | Exact wall (s) | Ratio (exact/uncl) | KOFAM_SCAN uncl (s) | KOFAM_SCAN exact (s) | Lossless diff count |",
+        "| Pair | Order | Unclustered wall (s) | Exact wall (s) | Ratio (exact/uncl) | Summed KOFAM_SCAN task time uncl (s) | Summed KOFAM_SCAN task time exact (s) | Lossless diff count |",
         "| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for idx, pair in enumerate(summary["pair_results"], start=1):
