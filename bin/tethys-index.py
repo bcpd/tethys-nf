@@ -32,7 +32,10 @@ from pyexeggutor import (
 
 from tethys.index import(
     build_index_md5_manifest,
+    md5_file,
     process_genomic_databases_and_check_inputs,
+    publish_staged_files_with_rollback,
+    required_index_artifacts,
     update_genome_database_with_fasta_filepaths_and_check_inputs,
     load_pathway_database_and_check_inputs,
     check_salmon_index,
@@ -69,6 +72,7 @@ def main(args=None):
     parser_io.add_argument("-d","--index_directory", type=str, required=True, help = "path/to/index_directory/")
     parser_io.add_argument("-u", "--update_with_genomes", action="store_true",  help = "Update databases with genomes for Sylph sketches")
     parser_io.add_argument("--index_manifest_sha256", type=str, default=None, help="Optional expected 64-hex SHA-256 digest of existing index/md5hashes.json verified before --update_with_genomes")
+    parser_io.add_argument("--allow_unverified_legacy_index", action="store_true", help="Explicitly allow updating a legacy manifest-free index without md5hashes.json verification (incompatible with --index_manifest_sha256)")
     parser_io.add_argument("--annotation_metadata", type=str, default=None, help = "Optional annotation_metadata.json whose provenance keys are recorded in config.json")
 
     parser_utility = parser.add_argument_group('Utility arguments')
@@ -96,6 +100,9 @@ def main(args=None):
 
     logger = build_logger("tethys index")
     logger.info(f"Command: {sys.argv}")
+
+    if opts.allow_unverified_legacy_index and opts.index_manifest_sha256:
+        parser.error("--allow_unverified_legacy_index cannot be combined with --index_manifest_sha256")
 
     if opts.update_with_genomes:
         if not opts.genomes:
@@ -242,12 +249,20 @@ def main(args=None):
     else:
         verify_index_integrity(
             opts.index_directory,
-            ["config.json", "database/gene_to_data.pkl.gz", "database/genome_to_data.pkl.gz"],
+            ["config.json"],
             expected_manifest_sha256=opts.index_manifest_sha256,
+            allow_unverified_legacy=bool(opts.allow_unverified_legacy_index),
         )
         config_filepath = os.path.join(opts.index_directory, "config.json")
         logger.info(f"Loading config: {config_filepath}")
         config = read_json(config_filepath)
+        verify_index_integrity(
+            opts.index_directory,
+            required_index_artifacts(opts.index_directory, mode="update_with_genomes", config=config),
+            expected_manifest_sha256=opts.index_manifest_sha256,
+            allow_unverified_legacy=bool(opts.allow_unverified_legacy_index),
+            verify_salmon_tree=True,
+        )
 
         logger.info("Updating genome database with filepaths")
         config, gene_to_data, genome_to_data = update_genome_database_with_fasta_filepaths_and_check_inputs(
@@ -258,10 +273,11 @@ def main(args=None):
             enforce_genome_match=not opts.no_check,
         )
 
-        # Stage Sylph sketch and updated metadata before replacing live index files
+        # Stage Sylph sketch, updated metadata, replacement manifest, and logs before replacing live index files
         stage_dir = tempfile.mkdtemp(prefix=".tethys_update_", dir=opts.index_directory)
         try:
             os.makedirs(os.path.join(stage_dir, "database"), exist_ok=True)
+            os.makedirs(os.path.join(stage_dir, "logs"), exist_ok=True)
             os.makedirs(os.path.join(stage_dir, "tmp"), exist_ok=True)
             genome_filepaths = os.path.join(stage_dir, "tmp", "genome_filepaths.list")
             with open_file_writer(genome_filepaths) as f:
@@ -270,7 +286,7 @@ def main(args=None):
             logger.info("Running Sylph genome sketcher (staged update)")
             run_sylph_genomes_sketcher(
                 logger=logger,
-                log_directory=os.path.join(opts.index_directory, "logs"),
+                log_directory=os.path.join(stage_dir, "logs"),
                 sylph_executable=opts.sylph_executable,
                 n_jobs=opts.n_jobs,
                 genome_filepaths=genome_filepaths,
@@ -281,17 +297,38 @@ def main(args=None):
                 sylph_sketch_options=opts.sylph_sketch_options,
             )
             staged_syldb = os.path.join(stage_dir, "database", "genomes.syldb")
-            if not os.path.isfile(staged_syldb):
-                raise FileNotFoundError(f"Staged Sylph sketch missing: {staged_syldb}")
+            if not os.path.isfile(staged_syldb) or os.path.getsize(staged_syldb) == 0:
+                raise FileNotFoundError(f"Staged Sylph sketch missing or empty: {staged_syldb}")
             staged_cfg = os.path.join(stage_dir, "config.json")
             staged_genome_pkl = os.path.join(stage_dir, "database", "genome_to_data.pkl.gz")
             write_json(config, staged_cfg)
             write_pickle(genome_to_data, staged_genome_pkl)
 
-            os.replace(staged_syldb, os.path.join(opts.index_directory, "database", "genomes.syldb"))
-            os.replace(staged_genome_pkl, os.path.join(opts.index_directory, "database", "genome_to_data.pkl.gz"))
-            os.replace(staged_cfg, config_filepath)
-            os.replace(genome_filepaths, os.path.join(opts.index_directory, "tmp", "genome_filepaths.list"))
+            staged_manifest = build_index_md5_manifest(opts.index_directory)
+            staged_manifest["config.json"] = md5_file(staged_cfg)
+            staged_manifest["database/genomes.syldb"] = md5_file(staged_syldb)
+            staged_manifest["database/genome_to_data.pkl.gz"] = md5_file(staged_genome_pkl)
+            staged_manifest = dict(sorted(staged_manifest.items()))
+            staged_md5_path = os.path.join(stage_dir, "md5hashes.json")
+            write_json(staged_manifest, staged_md5_path)
+
+            publish_relpaths = [
+                "database/genomes.syldb",
+                "database/genome_to_data.pkl.gz",
+                "config.json",
+                "md5hashes.json",
+                "tmp/genome_filepaths.list",
+            ]
+            staged_logs_dir = os.path.join(stage_dir, "logs")
+            for log_name in sorted(os.listdir(staged_logs_dir)):
+                if os.path.isfile(os.path.join(staged_logs_dir, log_name)):
+                    publish_relpaths.append(f"logs/{log_name}")
+
+            publish_staged_files_with_rollback(
+                opts.index_directory,
+                stage_dir,
+                publish_relpaths,
+            )
         finally:
             shutil.rmtree(stage_dir, ignore_errors=True)
 
@@ -317,10 +354,18 @@ def main(args=None):
     elif not opts.update_with_genomes:
         logger.warning("--genomes not provided so the catalog builder is not building Sylph sketches")
 
-    md5hash_filepath = os.path.join(opts.index_directory, "md5hashes.json")
-    logger.info(f"Calculating canonical index-relative md5 hashes: {md5hash_filepath}")
-    file_to_hash = build_index_md5_manifest(opts.index_directory)
-    write_json(file_to_hash, md5hash_filepath)
+    if not opts.update_with_genomes:
+        md5hash_filepath = os.path.join(opts.index_directory, "md5hashes.json")
+        logger.info(f"Calculating canonical index-relative md5 hashes: {md5hash_filepath}")
+        file_to_hash = build_index_md5_manifest(opts.index_directory)
+        fd, tmp_md5 = tempfile.mkstemp(prefix=".md5hashes_", suffix=".json", dir=opts.index_directory)
+        os.close(fd)
+        try:
+            write_json(file_to_hash, tmp_md5)
+            os.replace(tmp_md5, md5hash_filepath)
+        finally:
+            if os.path.exists(tmp_md5):
+                os.unlink(tmp_md5)
 
     logger.info(f"Completed building tethys index: {opts.index_directory}")
     logger.info(f"Directory size of tethys index: {format_bytes(get_directory_size(opts.index_directory))}")

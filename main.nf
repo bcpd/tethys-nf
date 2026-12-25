@@ -152,6 +152,125 @@ def sha256FileHex(path) {
   return md.digest().collect { b -> String.format('%02x', b & 0xff) }.join('')
 }
 
+def verifyLocalIndexArtifact(idxRoot, md5Manifest, normalizedManifest, relStr) {
+  if( !normalizedManifest.containsKey(relStr) ) {
+    throw new IllegalArgumentException("Index md5hashes.json (${md5Manifest}) is missing required digest entry for '${relStr}'")
+  }
+  def targetFile = idxRoot.resolve(relStr)
+  if( !targetFile.isFile() ) {
+    throw new IllegalArgumentException("Missing required index artifact listed in md5hashes.json: ${targetFile}")
+  }
+  def actualMd5 = md5FileHex(targetFile)
+  def expectedMd5 = normalizedManifest[relStr]
+  if( actualMd5 != expectedMd5 ) {
+    throw new IllegalArgumentException(
+      "MD5 mismatch for index artifact '${relStr}' (${targetFile}): expected ${expectedMd5}, got ${actualMd5}"
+    )
+  }
+}
+
+def verifyLocalIndexManifest(idxRoot, runMode, expectedManifestSha) {
+  def salmonRequiredFiles = [
+    'seq.bin', 'info.json', 'pre_indexing.log', 'ref_indexing.log',
+    'ctable.bin', 'refAccumLengths.bin', 'mphf.bin', 'versionInfo.json',
+    'duplicate_clusters.tsv', 'ctg_offsets.bin', 'reflengths.bin',
+    'pos.bin', 'refseq.bin', 'complete_ref_lens.bin', 'rank.bin'
+  ]
+  def md5Manifest = idxRoot.resolve('md5hashes.json')
+  if( !md5Manifest.isFile() ) {
+    def reason = expectedManifestSha != null
+      ? "Missing index md5hashes.json required by --index_manifest_sha256: ${md5Manifest}"
+      : "Missing index md5hashes.json required for verified ${runMode} workflow: ${md5Manifest}"
+    throw new IllegalArgumentException(reason)
+  }
+  if( expectedManifestSha != null ) {
+    def actualManifestSha = sha256FileHex(md5Manifest)
+    if( actualManifestSha != expectedManifestSha ) {
+      throw new IllegalArgumentException(
+        "SHA-256 mismatch for index md5hashes.json (${md5Manifest}): expected ${expectedManifestSha}, got ${actualManifestSha}"
+      )
+    }
+  }
+  def parsedManifest = new groovy.json.JsonSlurper().parse(md5Manifest.toFile())
+  if( !(parsedManifest instanceof Map) ) {
+    throw new IllegalArgumentException("Malformed index md5hashes.json (expected JSON object): ${md5Manifest}")
+  }
+  def normalizedManifest = [:]
+  def knownRoots = ['database/', 'salmon_index/', 'logs/', 'tmp/']
+  parsedManifest.each { rawRel, expectedMd5 ->
+    def key = rawRel.toString().replace('\\', '/').replaceFirst('^\\./', '')
+    def canonical = key
+    if( key != 'config.json' && !knownRoots.any { key.startsWith(it) } ) {
+      if( key.endsWith('/config.json') ) {
+        canonical = 'config.json'
+      } else {
+        def matchedPrefix = knownRoots.find { prefix -> key.lastIndexOf("/${prefix}") != -1 }
+        if( matchedPrefix != null ) {
+          canonical = key.substring(key.lastIndexOf("/${matchedPrefix}") + 1)
+        }
+      }
+    }
+    def normMd5 = expectedMd5.toString().trim().toLowerCase()
+    if( normalizedManifest.containsKey(canonical) && normalizedManifest[canonical] != normMd5 ) {
+      throw new IllegalArgumentException("Conflicting manifest entries for '${canonical}' in ${md5Manifest}")
+    }
+    normalizedManifest[canonical] = normMd5
+  }
+
+  // Verify config.json BEFORE parsing it
+  verifyLocalIndexArtifact(idxRoot, md5Manifest, normalizedManifest, 'config.json')
+  def cfgPath = idxRoot.resolve('config.json')
+  def idxCfg = new groovy.json.JsonSlurper().parse(cfgPath.toFile())
+  def cfgMap = (idxCfg instanceof Map) ? idxCfg : [:]
+
+  def requiredArtifacts = new LinkedHashSet<String>([
+    'config.json',
+    'database/gene_to_data.pkl.gz',
+    'database/genome_to_data.pkl.gz'
+  ])
+  if( cfgMap.contains_pathways == true ) {
+    requiredArtifacts.add('database/modules_table.tsv')
+  }
+  if( runMode == 'profile' || cfgMap.contains_genome_filepaths == true || idxRoot.resolve('database/genomes.syldb').isFile() || normalizedManifest.containsKey('database/genomes.syldb') ) {
+    requiredArtifacts.add('database/genomes.syldb')
+  }
+  salmonRequiredFiles.each { fn ->
+    requiredArtifacts.add("salmon_index/${fn}".toString())
+  }
+  def salmonDir = idxRoot.resolve('salmon_index')
+  if( java.nio.file.Files.isDirectory(salmonDir) ) {
+    java.nio.file.Files.walk(salmonDir).withCloseable { stream ->
+      stream.filter { p -> java.nio.file.Files.isRegularFile(p) }.forEach { p ->
+        def relPath = idxRoot.relativize(p)
+        def parts = (0..<relPath.getNameCount()).collect { idx -> relPath.getName(idx).toString() }
+        if( !parts.any { part -> part.startsWith('.') } ) {
+          requiredArtifacts.add(parts.join('/'))
+        }
+      }
+    }
+  }
+  normalizedManifest.keySet().each { relKey ->
+    if( relKey.toString().startsWith('salmon_index/') ) {
+      requiredArtifacts.add(relKey.toString())
+    }
+  }
+
+  requiredArtifacts.each { relStr ->
+    verifyLocalIndexArtifact(idxRoot, md5Manifest, normalizedManifest, relStr)
+  }
+
+  if( cfgMap.contains_pathways == true && cfgMap.pathway_db_sha256 ) {
+    def expectedPwSha = cfgMap.pathway_db_sha256.toString().trim().toLowerCase()
+    def pwFile = idxRoot.resolve('database/modules_table.tsv')
+    def actualPwSha = sha256FileHex(pwFile)
+    if( actualPwSha != expectedPwSha ) {
+      throw new IllegalArgumentException(
+        "SHA-256 mismatch for index database/modules_table.tsv (${pwFile}): expected ${expectedPwSha}, got ${actualPwSha}"
+      )
+    }
+  }
+}
+
 def md5FileHex(path) {
   def md = java.security.MessageDigest.getInstance('MD5')
   java.nio.file.Files.newInputStream(path).withCloseable { stream ->
@@ -567,70 +686,18 @@ def validateAnnotationParams(runMode, cloud) {
       }
     }
   }
-  if( !cloud && (runMode in ['profile', 'merge']) && params.index_manifest_sha256 != null ) {
+  if( !cloud && (runMode in ['profile', 'merge']) ) {
     def rawIdx = params.index_dir?.toString()?.trim()
     def idxRoot = rawIdx
       ? file(canonicalLocalLocator(rawIdx), glob: false)
       : file(stripTrailingSlashes(params.outdir), glob: false).resolve('build/tethys/index')
     def md5Manifest = idxRoot.resolve('md5hashes.json')
-    if( !md5Manifest.isFile() ) {
-      throw new IllegalArgumentException("Missing index md5hashes.json required by --index_manifest_sha256: ${md5Manifest}")
-    }
-    def expectedManifestSha = params.index_manifest_sha256.toString().trim().toLowerCase()
-    def actualManifestSha = sha256FileHex(md5Manifest)
-    if( actualManifestSha != expectedManifestSha ) {
-      throw new IllegalArgumentException(
-        "SHA-256 mismatch for index md5hashes.json (${md5Manifest}): expected ${expectedManifestSha}, got ${actualManifestSha}"
-      )
-    }
-    def parsedManifest = new groovy.json.JsonSlurper().parse(md5Manifest.toFile())
-    if( !(parsedManifest instanceof Map) ) {
-      throw new IllegalArgumentException("Malformed index md5hashes.json (expected JSON object): ${md5Manifest}")
-    }
-    def normalizedManifest = [:]
-    def knownRoots = ['database/', 'salmon_index/', 'logs/', 'tmp/']
-    parsedManifest.each { rawRel, expectedMd5 ->
-      def key = rawRel.toString().replace('\\', '/').replaceFirst('^\\./', '')
-      def canonical = key
-      if( key != 'config.json' && !knownRoots.any { key.startsWith(it) } ) {
-        if( key.endsWith('/config.json') ) {
-          canonical = 'config.json'
-        } else {
-          def matchedPrefix = knownRoots.find { prefix -> key.lastIndexOf("/${prefix}") != -1 }
-          if( matchedPrefix != null ) {
-            canonical = key.substring(key.lastIndexOf("/${matchedPrefix}") + 1)
-          }
-        }
-      }
-      def normMd5 = expectedMd5.toString().trim().toLowerCase()
-      if( normalizedManifest.containsKey(canonical) && normalizedManifest[canonical] != normMd5 ) {
-        throw new IllegalArgumentException("Conflicting manifest entries for '${canonical}' in ${md5Manifest}")
-      }
-      normalizedManifest[canonical] = normMd5
-    }
-    def requiredArtifacts = ['config.json', 'database/gene_to_data.pkl.gz', 'database/genome_to_data.pkl.gz']
-    def cfgPath = idxRoot.resolve('config.json')
-    if( cfgPath.isFile() ) {
-      def idxCfg = new groovy.json.JsonSlurper().parse(cfgPath.toFile())
-      if( idxCfg instanceof Map && idxCfg.contains_pathways == true ) {
-        requiredArtifacts.add('database/modules_table.tsv')
-      }
-    }
-    requiredArtifacts.each { relStr ->
-      if( !normalizedManifest.containsKey(relStr) ) {
-        throw new IllegalArgumentException("Index md5hashes.json (${md5Manifest}) is missing required digest entry for '${relStr}'")
-      }
-      def targetFile = idxRoot.resolve(relStr)
-      if( !targetFile.isFile() ) {
-        throw new IllegalArgumentException("Missing required index artifact listed in md5hashes.json: ${targetFile}")
-      }
-      def actualMd5 = md5FileHex(targetFile)
-      def expectedMd5 = normalizedManifest[relStr]
-      if( actualMd5 != expectedMd5 ) {
-        throw new IllegalArgumentException(
-          "MD5 mismatch for index artifact '${relStr}' (${targetFile}): expected ${expectedMd5}, got ${actualMd5}"
-        )
-      }
+    if( params.index_manifest_sha256 != null ) {
+      verifyLocalIndexManifest(idxRoot, runMode, params.index_manifest_sha256.toString().trim().toLowerCase())
+    } else if( runMode == 'profile' && (md5Manifest.isFile() || idxRoot.resolve('database').isDirectory() || idxRoot.resolve('salmon_index').isDirectory()) ) {
+      verifyLocalIndexManifest(idxRoot, runMode, null)
+    } else if( runMode == 'merge' && md5Manifest.isFile() ) {
+      verifyLocalIndexManifest(idxRoot, runMode, null)
     }
   }
 }
@@ -1124,9 +1191,11 @@ workflow merge_phase {
     tax_profiles: Channel<List<Path>>
     func_profiles: Channel<List<Path>>
     index_dir: Channel<Path?>
+    expected_samples: Channel<List<String>>
+    require_provenance: Channel<Boolean>
 
   main:
-    MERGE_ARTIFACTS(tax_profiles, func_profiles, index_dir)
+    MERGE_ARTIFACTS(tax_profiles, func_profiles, index_dir, expected_samples, require_provenance)
 }
 
 def requireS3(value, name) {
@@ -1302,7 +1371,8 @@ workflow {
       samples = loadSampleReads(params.samplesheet, params.reads, runMode)
       indexChannel = channel.value(file(stripTrailingSlashes(requireParam(params.index_dir, 'index_dir', runMode)), checkIfExists: true, glob: false))
       profiles = profile_phase(samples, indexChannel)
-      merge_phase(profiles.tax, profiles.func, indexChannel)
+      expectedSamples = samples.map { s -> s.sample_id }.toSortedList()
+      merge_phase(profiles.tax, profiles.func, indexChannel, expectedSamples, channel.value(!isCloud))
     }
     else if( runMode == 'all' ) {
       samples = loadSampleReads(params.samplesheet, params.reads, runMode)
@@ -1316,7 +1386,8 @@ workflow {
         samples
       )
       profiles = profile_phase(samples, indexChannel)
-      merge_phase(profiles.tax, profiles.func, indexChannel)
+      expectedSamples = samples.map { s -> s.sample_id }.toSortedList()
+      merge_phase(profiles.tax, profiles.func, indexChannel, expectedSamples, channel.value(!isCloud))
     }
     else if( runMode == 'merge' ) {
       outRoot = file(stripTrailingSlashes(params.outdir), glob: false)
@@ -1333,7 +1404,8 @@ workflow {
       }
       taxProfiles = channel.value([taxRoot])
       funcProfiles = channel.value([funcRoot])
-      merge_phase(taxProfiles, funcProfiles, indexChannel)
+      requireMergeProv = (!isCloud && params.index_manifest_sha256 != null)
+      merge_phase(taxProfiles, funcProfiles, indexChannel, channel.value([]), channel.value(requireMergeProv))
     }
     else {
       throw new IllegalArgumentException("Unsupported params.mode '${params.mode}'. Choose from: build, profile, merge, all.")

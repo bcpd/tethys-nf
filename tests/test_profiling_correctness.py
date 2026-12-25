@@ -256,6 +256,7 @@ class TestEmptyResultHandling(unittest.TestCase):
         self.assertEqual(list(df_gc.index.names), ["id_genome_cluster", "id_feature"])
 
     def test_profile_pathway_zero_reads_and_zero_matched_pathways_cli(self):
+        from tethys.index import build_index_md5_manifest
         from tethys.pathway_ebi import EBI_ENGINE_NAME, get_ebi_engine_version, get_packaged_modules_table_path
 
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -289,14 +290,8 @@ class TestEmptyResultHandling(unittest.TestCase):
                 "pathway_db_source": "packaged",
                 "pathway_db_sha256": _sha256_file(dst_tsv),
             }
-            manifest = {
-                "database/gene_to_data.pkl.gz": _md5_file(idx / "database" / "gene_to_data.pkl.gz"),
-                "database/genome_to_data.pkl.gz": _md5_file(idx / "database" / "genome_to_data.pkl.gz"),
-                "database/modules_table.tsv": _md5_file(dst_tsv),
-            }
             (idx / "config.json").write_text(json.dumps(config), encoding="utf-8")
-            manifest["config.json"] = _md5_file(idx / "config.json")
-            (idx / "md5hashes.json").write_text(json.dumps(manifest), encoding="utf-8")
+            (idx / "md5hashes.json").write_text(json.dumps(build_index_md5_manifest(idx)), encoding="utf-8")
 
             r1 = tmp / "s_R1.fastq"
             r2 = tmp / "s_R2.fastq"
@@ -350,6 +345,8 @@ class TestEmptyResultHandling(unittest.TestCase):
                     self.assertTrue((out_dir / label / "output" / fname).is_file(), f"Missing {fname} for {label}")
 
     def test_profile_taxonomy_header_only_sylph_emits_typed_empty_parquets(self):
+        from tethys.index import build_index_md5_manifest
+
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp = Path(tmpdir)
             idx = tmp / "idx"
@@ -360,10 +357,7 @@ class TestEmptyResultHandling(unittest.TestCase):
                 pickle.dump(genome_to_data, fh)
             (idx / "config.json").write_text(json.dumps({"contains_genome_cluster_mapping": True}), encoding="utf-8")
             (idx / "md5hashes.json").write_text(
-                json.dumps({
-                    "config.json": _md5_file(idx / "config.json"),
-                    "database/genome_to_data.pkl.gz": _md5_file(idx / "database" / "genome_to_data.pkl.gz"),
-                }),
+                json.dumps(build_index_md5_manifest(idx)),
                 encoding="utf-8",
             )
             sketch = tmp / "reads.sylsp"
@@ -529,6 +523,7 @@ class TestEmptyResultHandling(unittest.TestCase):
 @unittest.skipUnless(all(find_spec(dep) for dep in CORE_DEPS), "Core merge/profile deps required")
 class TestCliAndSubprocessSafety(unittest.TestCase):
     def test_profile_pathway_preserves_numeric_and_na_gene_ids_in_quantsf(self):
+        from tethys.index import build_index_md5_manifest
         from tethys.pathway_ebi import EBI_ENGINE_NAME, get_ebi_engine_version, get_packaged_modules_table_path
 
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -566,14 +561,8 @@ class TestCliAndSubprocessSafety(unittest.TestCase):
                 "pathway_db_source": "packaged",
                 "pathway_db_sha256": _sha256_file(dst_tsv),
             }
-            manifest = {
-                "database/gene_to_data.pkl.gz": _md5_file(idx / "database" / "gene_to_data.pkl.gz"),
-                "database/genome_to_data.pkl.gz": _md5_file(idx / "database" / "genome_to_data.pkl.gz"),
-                "database/modules_table.tsv": _md5_file(dst_tsv),
-            }
             (idx / "config.json").write_text(json.dumps(config), encoding="utf-8")
-            manifest["config.json"] = _md5_file(idx / "config.json")
-            (idx / "md5hashes.json").write_text(json.dumps(manifest), encoding="utf-8")
+            (idx / "md5hashes.json").write_text(json.dumps(build_index_md5_manifest(idx)), encoding="utf-8")
 
             r1 = tmp / "s_R1.fastq"
             r2 = tmp / "s_R2.fastq"
@@ -706,6 +695,8 @@ class TestCliAndSubprocessSafety(unittest.TestCase):
             with gzip.open(idx / "database" / "genome_to_data.pkl.gz", "wb") as fh:
                 pickle.dump({"G1": {"id_genome_cluster": None}}, fh)
             (idx / "config.json").write_text(json.dumps({"contains_genome_filepaths": False}), encoding="utf-8")
+            from tethys.index import build_index_md5_manifest
+            (idx / "md5hashes.json").write_text(json.dumps(build_index_md5_manifest(idx)), encoding="utf-8")
 
             g_fna = tmp / "G1.fna"
             g_fna.write_text(">c1\nATGAAA\n", encoding="utf-8")
@@ -719,7 +710,7 @@ class TestCliAndSubprocessSafety(unittest.TestCase):
             fake_sylph.write_text(
                 "#!/bin/sh\n"
                 "while [ $# -gt 0 ]; do\n"
-                "  if [ \"$1\" = '-o' ]; then touch \"$2.syldb\"; shift 2; continue; fi\n"
+                "  if [ \"$1\" = '-o' ]; then printf 'SYLDB_DATA' > \"$2.syldb\"; shift 2; continue; fi\n"
                 "  shift\n"
                 "done\n",
                 encoding="utf-8",

@@ -19,6 +19,7 @@ import argparse
 import csv
 import gzip
 import json
+import os
 import random
 import shutil
 import subprocess
@@ -251,7 +252,9 @@ def build_synthetic_reads(
 
 
 def verify_smoke_outputs(outdir: Path, expected_samples: list[str]) -> None:
-    """Assert real-binary end-to-end outputs meet expected schema and pathway contracts."""
+    """Assert real-binary end-to-end outputs meet expected schema, provenance, and integrity contracts."""
+    import hashlib
+    import tempfile
     import numpy as np
     import xarray as xr
 
@@ -262,6 +265,76 @@ def verify_smoke_outputs(outdir: Path, expected_samples: list[str]) -> None:
     assert cfg.get("contains_pathways") is True, cfg
     assert (idx_dir / "database" / "modules_table.tsv").is_file()
     assert not (idx_dir / "database" / "pathway_to_data.pkl.gz").exists()
+
+    # Verify canonical manifest coverage & per-sample provenance files
+    manifest_path = idx_dir / "md5hashes.json"
+    assert manifest_path.is_file(), f"Missing {manifest_path}"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert "database/genomes.syldb" in manifest, "Manifest missing database/genomes.syldb"
+    assert "salmon_index/seq.bin" in manifest, "Manifest missing salmon_index/seq.bin"
+    assert not any(k.startswith(("logs/", "tmp/")) for k in manifest), (
+        f"Manifest should exclude mutable logs/ and tmp/: {sorted(manifest)}"
+    )
+    manifest_sha = hashlib.sha256(manifest_path.read_bytes()).hexdigest()
+    for branch in ("tax", "func"):
+        for sid in expected_samples:
+            prov_path = outdir / "profile" / branch / sid / "output" / "run_provenance.json"
+            assert prov_path.is_file(), f"Missing {prov_path}"
+            prov = json.loads(prov_path.read_text(encoding="utf-8"))
+            assert prov.get("index_sha256") == manifest_sha, (prov_path, prov, manifest_sha)
+            assert prov.get("detection_policy") == "legacy_gt_zero", (prov_path, prov)
+
+    # Real-binary adversarial integrity check on a relocated copy of the generated index:
+    # substituting genomes.syldb or mutating salmon_index/seq.bin MUST fail before profiling.
+    repo_root = Path(__file__).resolve().parents[2]
+    with tempfile.TemporaryDirectory(prefix="tethys_smoke_adv_") as tmpdir:
+        tmp = Path(tmpdir)
+        relocated = tmp / "relocated_index"
+        shutil.copytree(idx_dir, relocated)
+        dummy_r1 = tmp / "s_R1.fastq"
+        dummy_r2 = tmp / "s_R2.fastq"
+        dummy_r1.write_text("@r1\nACGT\n+\nIIII\n", encoding="utf-8")
+        dummy_r2.write_text("@r2\nACGT\n+\nIIII\n", encoding="utf-8")
+        dummy_sketch = tmp / "reads.sylsp"
+        dummy_sketch.write_bytes(b"dummy")
+
+        # Mutate genomes.syldb (preserving manifest + expected SHA-256)
+        syldb_path = relocated / "database" / "genomes.syldb"
+        orig_syldb = syldb_path.read_bytes()
+        syldb_path.write_bytes(orig_syldb + b"\x00")
+        res_tax = subprocess.run(
+            [
+                sys.executable, str(repo_root / "bin" / "tethys-profile-taxonomy.py"),
+                "-s", str(dummy_sketch), "-n", "adv_tax", "-d", str(relocated),
+                "-o", str(tmp / "out_tax"),
+                "--index_manifest_sha256", manifest_sha,
+                "--write_provenance",
+            ],
+            env={**os.environ, "PYTHONPATH": str(repo_root)},
+            text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60,
+        )
+        assert res_tax.returncode != 0 and "MD5 mismatch" in res_tax.stdout, (
+            f"Altered genomes.syldb must be rejected:\n{res_tax.stdout}"
+        )
+        syldb_path.write_bytes(orig_syldb)
+
+        # Mutate salmon_index/seq.bin (preserving manifest + expected SHA-256)
+        seq_bin = relocated / "salmon_index" / "seq.bin"
+        seq_bin.write_bytes(seq_bin.read_bytes() + b"\x00")
+        res_func = subprocess.run(
+            [
+                sys.executable, str(repo_root / "bin" / "tethys-profile-pathway.py"),
+                "-1", str(dummy_r1), "-2", str(dummy_r2), "-n", "adv_func", "-d", str(relocated),
+                "-o", str(tmp / "out_func"),
+                "--index_manifest_sha256", manifest_sha,
+                "--write_provenance",
+            ],
+            env={**os.environ, "PYTHONPATH": str(repo_root)},
+            text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60,
+        )
+        assert res_func.returncode != 0 and "MD5 mismatch" in res_func.stdout, (
+            f"Altered salmon_index/seq.bin must be rejected:\n{res_func.stdout}"
+        )
 
     artifacts = outdir / "artifacts"
     required_ncs = [

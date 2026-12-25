@@ -33,6 +33,7 @@ def _sha256_file(path: Path) -> str:
 @unittest.skipUnless(all(find_spec(dep) for dep in CORE_DEPS), "Core profile deps required")
 class TestSalmonMappings(unittest.TestCase):
     def test_profile_pathway_cli_does_not_require_samtools_when_mappings_disabled_or_sam(self):
+        from tethys.index import build_index_md5_manifest
         from tethys.pathway_ebi import EBI_ENGINE_NAME, get_ebi_engine_version, get_packaged_modules_table_path
 
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -69,12 +70,7 @@ class TestSalmonMappings(unittest.TestCase):
                 encoding="utf-8",
             )
             (idx / "md5hashes.json").write_text(
-                json.dumps({
-                    "config.json": _md5_file(idx / "config.json"),
-                    "database/gene_to_data.pkl.gz": _md5_file(idx / "database" / "gene_to_data.pkl.gz"),
-                    "database/genome_to_data.pkl.gz": _md5_file(idx / "database" / "genome_to_data.pkl.gz"),
-                    "database/modules_table.tsv": _md5_file(dst_tsv),
-                }),
+                json.dumps(build_index_md5_manifest(idx)),
                 encoding="utf-8",
             )
 
