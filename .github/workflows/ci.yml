@@ -68,9 +68,10 @@ jobs:
           sudo mv /tmp/nextflow /usr/local/bin/nextflow
           nextflow -version
 
-      - name: Verify fresh Micromamba solve of envs/build.yml and envs/tethys.yml
+      - name: Verify fresh Micromamba solve of environment.yml, envs/build.yml, and envs/tethys.yml
         shell: bash -el {0}
         run: |
+          micromamba create --dry-run -y -n tethys-unified -f environment.yml
           micromamba create -y -n tethys-build -f envs/build.yml
           micromamba create -y -n tethys-runtime -f envs/tethys.yml
 
