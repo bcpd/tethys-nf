@@ -21,7 +21,7 @@ process TETHYS_PREPROCESS {
   script:
   def annFormat = annotation_metadata ? 'custom' : 'pykofamsearch'
   def metaArg = annotation_metadata ? "--annotation_metadata \"${annotation_metadata}\"" : ''
-  def strictArg = (annotation_metadata && (params.annotation_backend == 'eggnog' || params.cluster_proteins || params.mgnify_dir != null || params.mgnify_manifest != null || params.gtdb_syldb != null)) ? '--strict_annotations' : ''
+  def strictArg = (annotation_metadata && (params.annotation_backend == 'eggnog' || params.cluster_proteins || params.mgnify_dir != null || params.mgnify_manifest != null || params.mgnify_catalogues != null || params.gtdb_syldb != null)) ? '--strict_annotations' : ''
   """
   set -eu
   export PYTHONPATH="${projectDir}:\${PYTHONPATH:-}"

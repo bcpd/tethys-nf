@@ -21,7 +21,7 @@ process TETHYS_INDEX {
   script:
   def profiles = workflow.profile.tokenize(',')
   def cloud = profiles.contains('awsbatch')
-  def useStagedGenomes = cloud || profiles.contains('docker') || params.mgnify_dir != null || params.mgnify_manifest != null || params.gtdb_syldb != null
+  def useStagedGenomes = cloud || profiles.contains('docker') || params.mgnify_dir != null || params.mgnify_manifest != null || params.mgnify_catalogues != null || params.gtdb_syldb != null
   def genomeList = "${preprocess_dir}/genomes.tsv.gz"
   def indexGenomes = useStagedGenomes ? 'staged-genomes.tsv' : genomeList
   def packagedPathway = !cloud && params.pathway_db?.toString()?.trim()?.toLowerCase() == 'packaged'

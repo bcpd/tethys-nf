@@ -485,7 +485,8 @@ class MgnifyWorkflowTests(unittest.TestCase):
             "    for gid, asm in retained: gf.write(f'{gid}\\t{asm}\\n')\n"
             "with gzip.open(out / 'cds.fasta.gz', 'wt') as cf: cf.write('>ok\\nATG\\n')\n"
             "if args.annotation_metadata:\n"
-            "    shutil.copyfile(args.annotation_metadata, out / 'annotation_metadata.json')\n",
+            "    shutil.copyfile(args.annotation_metadata, out / 'annotation_metadata.json')\n"
+            "(out / 'preprocess_flags.json').write_text(json.dumps({'strict_annotations': bool(args.strict_annotations)}))\n",
             encoding="utf-8",
         )
 
@@ -502,7 +503,7 @@ class MgnifyWorkflowTests(unittest.TestCase):
             "p.add_argument('--annotation_metadata', default=None)\n"
             "args, _ = p.parse_known_args()\n"
             "idx = Path(args.index_directory); idx.mkdir(parents=True, exist_ok=False)\n"
-            "cfg = {'contains_pathways': False, 'contains_genome_cluster_mapping': True}\n"
+            "cfg = {'contains_pathways': False, 'contains_genome_cluster_mapping': True, '_test_genomes_arg': args.genomes}\n"
             "if args.annotation_metadata:\n"
             "    cfg.update(json.loads(Path(args.annotation_metadata).read_text()))\n"
             "(idx / 'config.json').write_text(json.dumps(cfg, indent=2))\n",
@@ -846,6 +847,12 @@ class MgnifyWorkflowTests(unittest.TestCase):
             ann = fh.read()
         self.assertIn("MGYG000514283_00001\tK00001", ann)
         self.assertIn("MGYG000298013_00001\tK00002", ann)
+
+        # Verify TETHYS_PREPROCESS enforced --strict_annotations and TETHYS_INDEX used staged-genomes.tsv
+        prep_flags = json.loads((outdir / "build/tethys/preprocess/preprocess_flags.json").read_text(encoding="utf-8"))
+        self.assertTrue(prep_flags["strict_annotations"])
+        idx_cfg = json.loads((outdir / "build/tethys/index/config.json").read_text(encoding="utf-8"))
+        self.assertEqual(idx_cfg["_test_genomes_arg"], "staged-genomes.tsv")
 
         # Preflight guards: mutual exclusivity, invalid slug, invalid mode
         mg_dir = self.root / "dummy_mg_dir"
