@@ -441,19 +441,26 @@ def _load_mgnify_manifest(manifest_path: Path) -> list[MgnifyBundle]:
     return sorted(bundles, key=lambda b: b.genome_id)
 
 
-def _load_mgnify_metadata(meta_path: Path) -> dict[str, str]:
+def _load_mgnify_metadata(meta_path: Path) -> tuple[dict[str, str], dict[str, str]]:
     species_by_genome: dict[str, str] = {}
+    catalog_by_genome: dict[str, str] = {}
     with open_text_maybe_gz(meta_path) as fh:
         reader = csv.DictReader(fh, delimiter="\t")
         if not reader.fieldnames:
-            return species_by_genome
+            return species_by_genome, catalog_by_genome
         gcol = next((c for c in ("Genome", "genome", "genome_id") if c in reader.fieldnames), None)
         scol = next((c for c in ("Species_rep", "species_rep", "mgnify_species_id") if c in reader.fieldnames), None)
-        if gcol and scol:
+        ccol = next((c for c in ("catalog_version", "Catalog_version") if c in reader.fieldnames), None)
+        if gcol and (scol or ccol):
             for row in reader:
-                if row.get(gcol) and row.get(scol):
-                    species_by_genome[row[gcol].strip()] = row[scol].strip()
-    return species_by_genome
+                gid = (row.get(gcol) or "").strip()
+                if not gid:
+                    continue
+                if scol and row.get(scol):
+                    species_by_genome[gid] = row[scol].strip()
+                if ccol and row.get(ccol):
+                    catalog_by_genome[gid] = row[ccol].strip()
+    return species_by_genome, catalog_by_genome
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -473,7 +480,9 @@ def main(argv: list[str] | None = None) -> None:
         if args.mgnify_dir
         else _load_mgnify_manifest(Path(args.mgnify_manifest))
     )
-    meta_species = _load_mgnify_metadata(Path(args.mgnify_metadata)) if args.mgnify_metadata else {}
+    meta_species, meta_catalogs = (
+        _load_mgnify_metadata(Path(args.mgnify_metadata)) if args.mgnify_metadata else ({}, {})
+    )
 
     outdir = Path(args.outdir)
     asm_dir = outdir / "assemblies"
@@ -504,8 +513,9 @@ def main(argv: list[str] | None = None) -> None:
             tool_versions.add(str(egg_stats["detected_tool_version"]))
         if bundle.eggnog_db_version:
             db_versions.add(bundle.eggnog_db_version)
-        if bundle.catalog_version:
-            catalog_versions.add(bundle.catalog_version)
+        cat_ver = bundle.catalog_version or meta_catalogs.get(gid, "")
+        if cat_ver:
+            catalog_versions.add(cat_ver)
         sp_id = bundle.mgnify_species_id or meta_species.get(gid, "")
         if sp_id:
             species_ids[gid] = sp_id
@@ -591,7 +601,7 @@ def main(argv: list[str] | None = None) -> None:
                 "faa": dst_faa_rel,
                 "mgnify_species_id": sp_id or None,
                 "eggnog_db_version": bundle.eggnog_db_version or None,
-                "catalog_version": bundle.catalog_version or None,
+                "catalog_version": cat_ver or None,
                 "extraction_mode": extraction_mode,
                 "n_cds": len(cds_ids),
                 "n_ko_genes": len(ko_map),

@@ -1,5 +1,7 @@
 import csv
+import functools
 import gzip
+import http.server
 import json
 import os
 import shutil
@@ -7,12 +9,14 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 
 
 REPO = Path(__file__).resolve().parents[1]
 INGEST_SCRIPT = REPO / "bin" / "tethys-ingest-mgnify.py"
+FETCH_SCRIPT = REPO / "bin" / "tethys-fetch-mgnify.py"
 
 
 def _can_run_nextflow() -> tuple[bool, str]:
@@ -505,7 +509,7 @@ class MgnifyWorkflowTests(unittest.TestCase):
             encoding="utf-8",
         )
 
-    def _run_nf(self, *args, expected_error: str | None = None):
+    def _run_nf(self, *args, expected_error: str | None = None, extra_env: dict[str, str] | None = None):
         arg_list = list(args)
         if "--pathway_db" not in arg_list and ("build" in arg_list or "all" in arg_list):
             pw = self.root / "pathway_stub.pkl.gz"
@@ -517,6 +521,7 @@ class MgnifyWorkflowTests(unittest.TestCase):
             "PATH": f"{self.root / 'bin'}:{os.environ.get('PATH', '')}",
             "NXF_OFFLINE": "true",
             "NXF_DISABLE_CHECK_LATEST": "true",
+            **(extra_env or {}),
         }
         res = subprocess.run(
             ["nextflow", "run", "main.nf", "-c", str(self.local_cfg), "-ansi-log", "false", *arg_list],
@@ -806,6 +811,301 @@ class MgnifyWorkflowTests(unittest.TestCase):
         )
         self.assertNotEqual(res.returncode, 0, res.stdout)
         self.assertIn("not supported on awsbatch", res.stdout.lower())
+
+    def test_mgnify_catalogues_end_to_end_and_guards(self):
+        srv_root = self.root / "mock_ebi_ftp"
+        _build_mock_ebi_ftp(srv_root)
+        server, base_url, _ = _start_mock_http_server(srv_root)
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.server_close)
+
+        cache_dir = self.root / "mgnify_cache"
+        outdir = self.root / "res_mgnify_catalogues"
+        self._run_nf(
+            "--mode", "build",
+            "--mgnify_catalogues", "human-skin-v1-0,human-oral/v1.0.1",
+            "--mgnify_cache_dir", str(cache_dir),
+            "--skip_checkm2", "true",
+            "--outdir", str(outdir),
+            "-with-trace", "mg_cat.tsv",
+            extra_env={"TETHYS_MGNIFY_BASE_URL": base_url},
+        )
+        trace = (self.root / "mg_cat.tsv").read_text(encoding="utf-8")
+        self.assertIn("FETCH_MGNIFY_CATALOGUES", trace)
+        self.assertIn("INGEST_MGNIFY", trace)
+        self.assertNotIn("PRODIGAL_PYRO", trace)
+        self.assertNotIn("KOFAM_SCAN", trace)
+
+        prov = json.loads((outdir / "build/mgnify/mgnify_provenance.json").read_text(encoding="utf-8"))
+        self.assertEqual(prov["n_genomes"], 2)
+        self.assertEqual(prov["catalog_version"], "human-oral/v1.0.1,human-skin/v1.0")
+        self.assertEqual(prov["species_ids"]["MGYG000514283"], "MGYG000514283")
+        self.assertEqual(prov["species_ids"]["MGYG000298013"], "MGYG000298013")
+
+        with gzip.open(outdir / "build/tethys/annotations.tsv.gz", "rt", encoding="utf-8") as fh:
+            ann = fh.read()
+        self.assertIn("MGYG000514283_00001\tK00001", ann)
+        self.assertIn("MGYG000298013_00001\tK00002", ann)
+
+        # Preflight guards: mutual exclusivity, invalid slug, invalid mode
+        mg_dir = self.root / "dummy_mg_dir"
+        mg_dir.mkdir()
+        self._run_nf(
+            "--mode", "build",
+            "--mgnify_catalogues", "human-skin-v1-0",
+            "--mgnify_dir", str(mg_dir),
+            "--skip_checkm2", "true",
+            "--outdir", str(self.root / "res_cat_excl"),
+            expected_error="Provide only one of --mgnify_dir, --mgnify_manifest, or --mgnify_catalogues",
+        )
+        self._run_nf(
+            "--mode", "build",
+            "--mgnify_catalogues", "../bad-catalogue",
+            "--skip_checkm2", "true",
+            "--outdir", str(self.root / "res_cat_bad"),
+            expected_error="Invalid",
+        )
+        self._run_nf(
+            "--mode", "profile",
+            "--mgnify_catalogues", "human-skin-v1-0",
+            "--index_dir", str(outdir / "build/tethys/index"),
+            "--skip_checkm2", "true",
+            "--outdir", str(self.root / "res_cat_prof"),
+            expected_error="only valid in --mode build or --mode all",
+        )
+
+
+def _build_mock_ebi_ftp(root: Path) -> None:
+    """Create a realistic local mock EBI MGnify FTP tree with 2 prok catalogues, 1 euk catalogue, and 1 dup catalogue."""
+    # 1. human-skin/v1.0 (uncompressed prokaryotic)
+    skin = root / "human-skin" / "v1.0"
+    skin.mkdir(parents=True, exist_ok=True)
+    (skin / "genomes-all_metadata.tsv").write_text(
+        "Genome\tSpecies_rep\tLineage\tFTP_download\n"
+        "MGYG000511900\tMGYG000514283\td__Bacteria;s__Cutibacterium acnes\tftp://example/all_genomes/MGYG0005119/MGYG000511900/genomes1/MGYG000511900.gff.gz\n"
+        "MGYG000514283\tMGYG000514283\td__Bacteria;s__Cutibacterium acnes\tftp://example/all_genomes/MGYG0005142/MGYG000514283/genomes1/MGYG000514283.gff.gz\n",
+        encoding="utf-8",
+    )
+    sg = skin / "species_catalogue" / "MGYG0005142" / "MGYG000514283" / "genome"
+    sg.mkdir(parents=True, exist_ok=True)
+    (sg / "MGYG000514283.fna").write_text(">c1\nATGAAACCC\n", encoding="utf-8")
+    (sg / "MGYG000514283.gff").write_text(
+        "##gff-version 3\nc1\tProkka\tCDS\t1\t9\t.\t+\t0\tID=MGYG000514283_00001\n",
+        encoding="utf-8",
+    )
+    (sg / "MGYG000514283_eggNOG.tsv").write_text(
+        "#query\tKEGG_ko\nMGYG000514283_00001\tko:K00001\n",
+        encoding="utf-8",
+    )
+    (sg / "MGYG000514283.faa").write_text(">MGYG000514283_00001\nMKP\n", encoding="utf-8")
+
+    # 2. human-oral/v1.0.1 (uncompressed prokaryotic)
+    oral = root / "human-oral" / "v1.0.1"
+    oral.mkdir(parents=True, exist_ok=True)
+    (oral / "genomes-all_metadata.tsv").write_text(
+        "Genome\tSpecies_rep\tLineage\tFTP_download\n"
+        "MGYG000298013\tMGYG000298013\td__Bacteria;s__Prevotella pallens\tftp://example/all_genomes/MGYG0002980/MGYG000298013/genomes1/MGYG000298013.gff.gz\n",
+        encoding="utf-8",
+    )
+    og = oral / "species_catalogue" / "MGYG0002980" / "MGYG000298013" / "genome"
+    og.mkdir(parents=True, exist_ok=True)
+    (og / "MGYG000298013.fna").write_text(">o1\nATGGGGTTT\n", encoding="utf-8")
+    (og / "MGYG000298013.gff").write_text(
+        "##gff-version 3\no1\tProkka\tCDS\t1\t9\t.\t+\t0\tID=MGYG000298013_00001\n",
+        encoding="utf-8",
+    )
+    (og / "MGYG000298013_eggNOG.tsv").write_text(
+        "#query\tKEGG_ko\nMGYG000298013_00001\tko:K00002\n",
+        encoding="utf-8",
+    )
+    (og / "MGYG000298013.faa").write_text(">MGYG000298013_00001\nMGF\n", encoding="utf-8")
+
+    # 3. human-skin-eukaryotes/v1.0 (gzipped eukaryotic multi-exon Parent= GFF3)
+    euk = root / "human-skin-eukaryotes" / "v1.0"
+    euk.mkdir(parents=True, exist_ok=True)
+    (euk / "genomes-all_metadata.tsv").write_text(
+        "Genome\tSpecies_rep\tBUSCO_quality\tLineage\tFTP_download\n"
+        "MGYG000535940\tMGYG000535940\tComplete:90%\td__Eukaryota;s__Malassezia restricta\tftp://example/all_genomes/MGYG0005359/MGYG000535940/genomes1/MGYG000535940.gff.gz\n",
+        encoding="utf-8",
+    )
+    eg = euk / "species_catalogue" / "MGYG0005359" / "MGYG000535940" / "genome"
+    eg.mkdir(parents=True, exist_ok=True)
+    _write_gz(eg / "MGYG000535940.fna.gz", ">e1\nATGCCCAAA\n")
+    _write_gz(
+        eg / "MGYG000535940.gff.gz",
+        "##gff-version 3\n"
+        "e1\tBRAKER\tCDS\t1\t3\t.\t+\t0\tID=MGYG000535940_00001.t1.CDS1;Parent=MGYG000535940_00001.t1\n"
+        "e1\tBRAKER\tCDS\t7\t9\t.\t+\t0\tID=MGYG000535940_00001.t1.CDS2;Parent=MGYG000535940_00001.t1\n",
+    )
+    _write_gz(
+        eg / "MGYG000535940_eggNOG.tsv.gz",
+        "#query\tKEGG_ko\nMGYG000535940_00001.t1\tko:K00003\n",
+    )
+    _write_gz(eg / "MGYG000535940.faa.gz", ">MGYG000535940_00001.t1\nMK\n")
+
+    # 4. dup-cat/v1.0 (duplicate genome ID MGYG000514283 for collision test)
+    dup = root / "dup-cat" / "v1.0"
+    dup.mkdir(parents=True, exist_ok=True)
+    (dup / "genomes-all_metadata.tsv").write_text(
+        "Genome\tSpecies_rep\tLineage\nMGYG000514283\tMGYG000514283\td__Bacteria\n",
+        encoding="utf-8",
+    )
+
+
+def _start_mock_http_server(root: Path) -> tuple[http.server.ThreadingHTTPServer, str, list[str]]:
+    requests_log: list[str] = []
+
+    class _Handler(http.server.SimpleHTTPRequestHandler):
+        def do_GET(self):
+            requests_log.append(self.path)
+            super().do_GET()
+
+        def log_message(self, fmt, *args):
+            pass
+
+    handler = functools.partial(_Handler, directory=str(root))
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    port = server.server_address[1]
+    return server, f"http://127.0.0.1:{port}", requests_log
+
+
+class MgnifyFetchCliTests(unittest.TestCase):
+    def _run_fetch(self, *args: str) -> subprocess.CompletedProcess:
+        env = {**os.environ, "PYTHONPATH": str(REPO)}
+        return subprocess.run(
+            [sys.executable, str(FETCH_SCRIPT), *args],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+
+    def _run_ingest(self, *args: str) -> subprocess.CompletedProcess:
+        env = {**os.environ, "PYTHONPATH": str(REPO)}
+        return subprocess.run(
+            [sys.executable, str(INGEST_SCRIPT), *args],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+
+    def test_normalize_catalogue_spec_variants_and_rejections(self):
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("tethys_fetch_mgnify", FETCH_SCRIPT)
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        self.assertEqual(mod.normalize_catalogue_spec("human-skin-v1-0"), "human-skin/v1.0")
+        self.assertEqual(mod.normalize_catalogue_spec("human-skin/v1.0"), "human-skin/v1.0")
+        self.assertEqual(mod.normalize_catalogue_spec("human-oral-v1-0-1"), "human-oral/v1.0.1")
+        self.assertEqual(
+            mod.normalize_catalogue_spec("human-skin-eukaryotes-v1-0"), "human-skin-eukaryotes/v1.0"
+        )
+        self.assertEqual(
+            mod.normalize_catalogue_spec(
+                "https://www.ebi.ac.uk/metagenomics/genome-catalogues/human-gut-v2-0-2"
+            ),
+            "human-gut/v2.0.2",
+        )
+        self.assertEqual(
+            mod.normalize_catalogue_spec(
+                "https://ftp.ebi.ac.uk/pub/databases/metagenomics/mgnify_genomes/human-skin/v1.0/"
+            ),
+            "human-skin/v1.0",
+        )
+        self.assertEqual(
+            mod.parse_catalogue_list(["human-skin-v1-0, human-oral/v1.0.1"]),
+            ["human-skin/v1.0", "human-oral/v1.0.1"],
+        )
+
+        for bad in (
+            "",
+            "human-skin",
+            "../human-skin/v1.0",
+            "human skin/v1.0",
+            "https://example.org/other/path",
+            "https://www.ebi.ac.uk/metagenomics/genome-catalogues/human-skin-v1-0?foo=bar",
+        ):
+            with self.assertRaises(ValueError, msg=f"Expected rejection for {bad!r}"):
+                mod.normalize_catalogue_spec(bad)
+
+        with self.assertRaises(ValueError):
+            mod.parse_catalogue_list(["human-skin-v1-0,human-skin/v1.0"])
+
+    def test_fetch_two_prok_and_euk_catalogues_with_cache_and_duplicate_guard(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            ftp_root = tmp / "mock_ftp"
+            _build_mock_ebi_ftp(ftp_root)
+            server, base_url, req_log = _start_mock_http_server(ftp_root)
+            self.addCleanup(server.shutdown)
+            self.addCleanup(server.server_close)
+
+            cache = tmp / "cache"
+            out1 = tmp / "fetch_two_prok"
+            p1 = self._run_fetch(
+                "--catalogues", "human-skin-v1-0,human-oral/v1.0.1",
+                "--cache_dir", str(cache),
+                "--base_url", base_url,
+                "-o", str(out1),
+            )
+            self.assertEqual(p1.returncode, 0, msg=p1.stderr)
+            manifest1 = json.loads((out1 / "fetch_manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(manifest1["n_genomes"], 2)
+            self.assertFalse(any(p.endswith(".faa") for p in req_log))
+
+            ing1 = tmp / "ing1"
+            pi1 = self._run_ingest(
+                "--mgnify_dir", str(out1 / "catalogues"),
+                "--mgnify_metadata", str(out1 / "mgnify_metadata.tsv"),
+                "-o", str(ing1),
+            )
+            self.assertEqual(pi1.returncode, 0, msg=pi1.stderr)
+            prov1 = json.loads((ing1 / "mgnify_provenance.json").read_text(encoding="utf-8"))
+            self.assertEqual(prov1["catalog_version"], "human-oral/v1.0.1,human-skin/v1.0")
+            self.assertEqual(sorted(prov1["genome_ids"]), ["MGYG000298013", "MGYG000514283"])
+
+            # Second fetch: human-skin-v1-0 (already cached!) + human-skin-eukaryotes-v1-0 with --include_faa
+            req_log.clear()
+            out2 = tmp / "fetch_prok_euk"
+            p2 = self._run_fetch(
+                "--catalogues", "human-skin-v1-0,human-skin-eukaryotes-v1-0",
+                "--cache_dir", str(cache),
+                "--base_url", base_url,
+                "--include_faa",
+                "-o", str(out2),
+            )
+            self.assertEqual(p2.returncode, 0, msg=p2.stderr)
+            # Cached skin metadata, fna, gff, eggNOG must NOT be re-downloaded; only its new .faa + euk files
+            self.assertFalse(any("MGYG000514283.fna" in p for p in req_log), req_log)
+            self.assertFalse(any("MGYG000514283.gff" in p for p in req_log), req_log)
+            self.assertTrue(any("MGYG000514283.faa" in p for p in req_log), req_log)
+            self.assertTrue(any("MGYG000535940.fna.gz" in p for p in req_log), req_log)
+
+            ing2 = tmp / "ing2"
+            pi2 = self._run_ingest(
+                "--mgnify_dir", str(out2 / "catalogues"),
+                "--mgnify_metadata", str(out2 / "mgnify_metadata.tsv"),
+                "--require_faa",
+                "-o", str(ing2),
+            )
+            self.assertEqual(pi2.returncode, 0, msg=pi2.stderr)
+            self.assertIn(">MGYG000535940_00001.t1\nATGAAA\n", (ing2 / "cds" / "MGYG000535940.ffn").read_text(encoding="utf-8"))
+
+            # Duplicate MGYG ID across catalogues must fail fast
+            p_dup = self._run_fetch(
+                "--catalogues", "human-skin-v1-0,dup-cat-v1-0",
+                "--cache_dir", str(cache),
+                "--base_url", base_url,
+                "-o", str(tmp / "fetch_dup"),
+            )
+            self.assertNotEqual(p_dup.returncode, 0)
+            self.assertIn("Duplicate MGnify species representative", p_dup.stderr)
 
 
 if __name__ == "__main__":
