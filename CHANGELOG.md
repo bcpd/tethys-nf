@@ -5,6 +5,8 @@ All notable changes to `tethys-nf` are documented in this file.
 ## [Unreleased]
 
 ### Improvements & Fixes
+- **Direct EBI MGnify catalogue downloads (`--mgnify_catalogues`, `--mgnify_cache_dir`):**
+  - Added `--mgnify_catalogues` to download and combine species representatives from any comma-separated list of EBI MGnify catalogues (accepting web slugs like `human-skin-v1-0,human-skin-eukaryotes-v1-0`, FTP paths like `human-skin/v1.0,human-oral/v1.0.1`, or EBI URLs), with atomic local caching under `--mgnify_cache_dir` (default: `${projectDir}/databases/mgnify`) and automatic species/catalogue provenance tracking (`bin/tethys-fetch-mgnify.py`, `modules/fetch_mgnify_catalogues.nf`).
 - **Combined prokaryotic + eukaryotic EBI MGnify ingestion (`bin/tethys-ingest-mgnify.py`):**
   - `--mgnify_dir` and `--mgnify_manifest` now automatically extract and splice eukaryotic multi-exon CDS features grouped by `Parent=` in EBI GFF3 files so extracted CDS IDs match `*_eggNOG.tsv.gz` transcript queries and `.faa.gz` headers without manual `.ffn.gz` preprocessing.
   - Ignored additional EBI MGnify companion files during directory discovery (`*_rRNAs.fasta*`, `*_pan-genome*`, `*_antismash.gff*`, `*_crisprcasfinder.gff*`, `*_dbcan.gff*`, `*_defense_finder.gff*`, `*_gecco.gff*`, `*_mobilome.gff*`, `*_sanntis.gff*`, `*_braker.gff*`, `*_metaeuk.gff*`).

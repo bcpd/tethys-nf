@@ -90,12 +90,12 @@ nextflow run . -profile conda,linux -resume \
 ```
 
 ### 4. Profile against pre-annotated EBI MGnify genomes *(experimental)*
-Skip `Pyrodigal` and `KOfamScan` (no KOfam database needed) by pointing to a downloaded MGnify `species_catalogue/` directory (`--mgnify_dir`) or a CSV manifest (`--mgnify_manifest`):
+Skip `Pyrodigal` and `KOfamScan` (no KOfam database needed) by listing one or more EBI MGnify catalogues with `--mgnify_catalogues` (downloaded and cached automatically), or point to local files with `--mgnify_dir` / `--mgnify_manifest`:
 
 ```bash
 nextflow run . -profile conda,linux -resume \
   --mode all \
-  --mgnify_dir /path/to/mgnify/species_catalogue \
+  --mgnify_catalogues human-skin-v1-0,human-skin-eukaryotes-v1-0 \
   --samplesheet /path/to/samplesheet.csv \
   --pathway_db packaged \
   --skip_checkm2 true \
@@ -262,12 +262,23 @@ The options below are implemented and tested for workflow execution, but have no
     --skip_checkm2 true \
     --outdir ./results_eggnog
   ```
-- **Pre-annotated EBI MGnify genomes (`--mgnify_dir` or `--mgnify_manifest`):**
+- **Pre-annotated EBI MGnify genomes (`--mgnify_catalogues`, `--mgnify_dir`, or `--mgnify_manifest`):**
   EBI [MGnify Genomes](https://www.ebi.ac.uk/metagenomics/browse/genomes/) ([FTP](https://ftp.ebi.ac.uk/pub/databases/metagenomics/mgnify_genomes/)) provides biome catalogues (human gut, skin, oral, marine, rumen, etc.) where each **species representative** under `species_catalogue/<prefix>/<MGYG...>/genome/` ships with its assembly (`*.fna[.gz]`), gene calls (`*.gff[.gz]`), proteins (`*.faa[.gz]`), and precomputed eggNOG annotations (`*_eggNOG.tsv[.gz]`). Non-representative genomes under `all_genomes/` do not include `*_eggNOG.tsv`, so pre-annotated ingestion targets species representatives (no `Pyrodigal` or `KOfamScan` step is needed).
 
-  You can pass MGnify genomes in one of two mutually exclusive ways:
-  1. **`--mgnify_dir <dir>` (simplest):** Point directly at a downloaded `species_catalogue/` tree—or a folder containing both prokaryotic and eukaryotic catalogues side by side—with matched `<id>.fna[.gz]`, `<id>.gff[.gz]` (or `<id>.ffn[.gz]`), and `<id>_eggNOG.tsv[.gz]` files. `tethys-nf` discovers each genome automatically, splices multi-exon eukaryotic GFF3 CDSs grouped by `Parent=` to match EBI `*_eggNOG.tsv.gz` transcript IDs, and ignores EBI companion files (`*_rRNAs.fasta*`, `*_pan-genome*`, `*_antismash.gff*`, `*_braker.gff*`, `*_metaeuk.gff*`, `*_dbcan.gff*`, etc.).
-  2. **`--mgnify_manifest <file.csv>` (explicit table):** Use a CSV or TSV manifest when you want to select a specific subset of genomes, supply pre-spliced `.ffn[.gz]` CDS files, or attach explicit species/catalogue provenance metadata:
+  You can supply MGnify genomes in one of three mutually exclusive ways:
+  1. **`--mgnify_catalogues <list>` (easiest — automatic download):** Pass a comma-separated list of any EBI MGnify catalogues using web slugs (`human-skin-v1-0,human-skin-eukaryotes-v1-0`), FTP paths (`human-skin/v1.0,human-oral/v1.0.1`), or EBI catalogue URLs. `tethys-nf` downloads only the required species-representative files (`*.fna[.gz]`, `*.gff[.gz]`, `*_eggNOG.tsv[.gz]`, plus `*.faa[.gz]` if CheckM2 is enabled), caches them locally under `--mgnify_cache_dir` (default: `${projectDir}/databases/mgnify`), and combines prokaryotic and eukaryotic catalogues automatically.
+     ```bash
+     nextflow run . -profile docker,linux -resume \
+       --mode all \
+       --mgnify_catalogues human-skin-v1-0,human-skin-eukaryotes-v1-0 \
+       --mgnify_cache_dir /data/cache/mgnify \
+       --samplesheet /path/to/samplesheet.csv \
+       --pathway_db packaged \
+       --skip_checkm2 true \
+       --outdir ./results_mgnify
+     ```
+  2. **`--mgnify_dir <dir>` (pre-downloaded folder):** Point directly at a downloaded `species_catalogue/` tree—or a folder containing multiple prokaryotic and/or eukaryotic catalogues side by side—with matched `<id>.fna[.gz]`, `<id>.gff[.gz]` (or `<id>.ffn[.gz]`), and `<id>_eggNOG.tsv[.gz]` files. `tethys-nf` discovers each genome automatically, splices multi-exon eukaryotic GFF3 CDSs grouped by `Parent=` to match EBI `*_eggNOG.tsv.gz` transcript IDs, and ignores EBI companion files (`*_rRNAs.fasta*`, `*_pan-genome*`, `*_antismash.gff*`, `*_braker.gff*`, `*_metaeuk.gff*`, `*_dbcan.gff*`, etc.).
+  3. **`--mgnify_manifest <file.csv>` (explicit table):** Use a CSV or TSV manifest when you want to select a specific subset of genomes, supply pre-spliced `.ffn[.gz]` CDS files, or attach explicit species/catalogue provenance metadata:
 
   | Column | Required | Description |
   | --- | --- | --- |
@@ -373,8 +384,10 @@ Legacy `-profile awsbatch` (`linux/amd64`, S3, frozen `database.pkl.gz`, `--skip
 
 | Parameter | Default | Description |
 | --- | --- | --- |
-| `--mgnify_manifest` | `null` | Explicit MGnify CSV/TSV manifest (mutually exclusive with `--mgnify_dir`) |
+| `--mgnify_manifest` | `null` | Explicit MGnify CSV/TSV manifest (mutually exclusive with `--mgnify_dir` and `--mgnify_catalogues`) |
 | `--mgnify_dir` | `null` | Flat or nested EBI FTP directory of MGnify genome bundles |
+| `--mgnify_catalogues` | `null` | Comma-separated EBI MGnify catalogues to download automatically (e.g. `human-skin-v1-0,human-skin-eukaryotes-v1-0` or `human-skin/v1.0,human-oral/v1.0.1`) |
+| `--mgnify_cache_dir` | `null` | Writable local cache directory for `--mgnify_catalogues` (default: `${projectDir}/databases/mgnify`) |
 | `--mgnify_metadata` | `null` | Optional MGnify `genomes-all_metadata.tsv[.gz]` for species provenance |
 | `--allow_mixed_annotations` | `false` | Allow combining MGnify (`eggNOG`) with `kofamscan`/`pykofamsearch` de-novo inputs |
 | `--gtdb_syldb` | `null` | Prebuilt GTDB `.syldb` sketch for read-guided pre-filtering (`build` or `all` only) |
