@@ -18,6 +18,7 @@ include { EGGNOG_MAPPER        } from './modules/eggnog_mapper.nf'
 include { MERGE_ANNOTATIONS    } from './modules/merge_annotations.nf'
 include { RECORD_KOFAM_META    } from './modules/record_kofam_meta.nf'
 include { INGEST_MGNIFY        } from './modules/ingest_mgnify.nf'
+include { FETCH_MGNIFY_CATALOGUES } from './modules/fetch_mgnify_catalogues.nf'
 include { INSPECT_GTDB_SYLDB   } from './modules/inspect_gtdb_syldb.nf'
 include { SYLPH_SCREEN         } from './modules/sylph_screen.nf'
 include { COLLECT_GTDB_HITS    } from './modules/collect_gtdb_hits.nf'
@@ -52,6 +53,8 @@ params {
   full_db_checksum: Boolean = false
   mgnify_dir: String? = null
   mgnify_manifest: String? = null
+  mgnify_catalogues: String? = null
+  mgnify_cache_dir: String? = null
   mgnify_metadata: String? = null
   allow_mixed_annotations: Boolean = false
   gtdb_syldb: String? = null
@@ -523,6 +526,62 @@ def findGenomeCollisionMessage(deNovoFiles, mgnifyFiles) {
   return msg
 }
 
+def normalizeMgnifyCatalogues(rawValue) {
+  def rawStr = (rawValue ?: '').toString().trim()
+  if( !rawStr ) {
+    throw new IllegalArgumentException("--mgnify_catalogues must contain at least one EBI MGnify catalogue name or URL.")
+  }
+  def normalized = []
+  def seen = [] as Set
+  rawStr.split(',').each { part ->
+    def tok = part.trim()
+    if( !tok ) { return }
+    if( tok ==~ /.*\s.*/ ) {
+      throw new IllegalArgumentException("Whitespace is not allowed in --mgnify_catalogues entry: '${tok}'")
+    }
+    if( tok.startsWith('http://') || tok.startsWith('https://') || tok.startsWith('ftp://') ) {
+      def uri = new java.net.URI(tok)
+      if( uri.query || uri.fragment ) {
+        throw new IllegalArgumentException("Unexpected query or fragment in --mgnify_catalogues URL: '${tok}'")
+      }
+      def p = (uri.path ?: '').replaceAll('^/+|/+$', '')
+      if( p.contains('genome-catalogues/') ) {
+        tok = p.substring(p.indexOf('genome-catalogues/') + 'genome-catalogues/'.length()).replaceAll('^/+|/+$', '')
+      } else if( p.contains('mgnify_genomes/') ) {
+        def segs = p.substring(p.indexOf('mgnify_genomes/') + 'mgnify_genomes/'.length()).split('/').findAll { it }
+        if( segs.size() < 2 ) {
+          throw new IllegalArgumentException("Could not parse <biome>/<version> from MGnify FTP URL: '${tok}'")
+        }
+        tok = "${segs[0]}/${segs[1]}"
+      } else {
+        throw new IllegalArgumentException("Unrecognized EBI MGnify catalogue URL: '${tok}'")
+      }
+    }
+    tok = tok.replaceAll('^/+|/+$', '')
+    if( tok.split('/').contains('..') ) {
+      throw new IllegalArgumentException("Invalid path traversal in --mgnify_catalogues entry: '${part.trim()}'")
+    }
+    if( !tok.contains('/') ) {
+      def m = (tok =~ /^([A-Za-z0-9][A-Za-z0-9._-]*)-(v\d+(?:-\d+)*)$/)
+      if( !m.matches() ) {
+        throw new IllegalArgumentException("Invalid --mgnify_catalogues entry '${part.trim()}'. Use '<biome>/<version>' (e.g. 'human-skin/v1.0'), catalogue ID (e.g. 'human-skin-v1-0'), or an EBI MGnify URL.")
+      }
+      tok = "${m.group(1)}/${m.group(2).replace('-', '.')}"
+    }
+    if( !(tok ==~ /^[A-Za-z0-9][A-Za-z0-9._-]*\/v\d+(?:\.\d+)*$/) ) {
+      throw new IllegalArgumentException("Invalid normalized --mgnify_catalogues entry '${tok}' (from '${part.trim()}').")
+    }
+    if( !seen.add(tok) ) {
+      throw new IllegalArgumentException("Duplicate MGnify catalogue in --mgnify_catalogues: '${tok}'")
+    }
+    normalized.add(tok)
+  }
+  if( normalized.isEmpty() ) {
+    throw new IllegalArgumentException("--mgnify_catalogues must contain at least one EBI MGnify catalogue name or URL.")
+  }
+  return normalized.join(',')
+}
+
 def validateAnnotationParams(runMode, cloud) {
   def backend = (params.annotation_backend ?: 'kofamscan').toString()
   if( !(backend in ['kofamscan', 'pykofamsearch', 'eggnog']) ) {
@@ -555,8 +614,15 @@ def validateAnnotationParams(runMode, cloud) {
   if( params.annotation_chunk_size < 0 ) {
     throw new IllegalArgumentException("--annotation_chunk_size must be >= 0, got ${params.annotation_chunk_size}")
   }
-  if( params.mgnify_dir && params.mgnify_manifest ) {
-    throw new IllegalArgumentException("Provide either --mgnify_dir or --mgnify_manifest, not both.")
+  def mgnifySources = [params.mgnify_dir, params.mgnify_manifest, params.mgnify_catalogues].findAll { it != null && it.toString().trim() != '' }
+  if( mgnifySources.size() > 1 ) {
+    throw new IllegalArgumentException("Provide only one of --mgnify_dir, --mgnify_manifest, or --mgnify_catalogues.")
+  }
+  if( params.mgnify_catalogues != null ) {
+    normalizeMgnifyCatalogues(params.mgnify_catalogues)
+    if( !(runMode in ['build', 'all']) ) {
+      throw new IllegalArgumentException("--mgnify_catalogues is only valid in --mode build or --mode all, not '${runMode}'.")
+    }
   }
   if( params.prefilter_min_ani < 0.0 || params.prefilter_min_ani > 100.0 ) {
     throw new IllegalArgumentException("--prefilter_min_ani must be in [0, 100], got ${params.prefilter_min_ani}")
@@ -613,9 +679,9 @@ def validateAnnotationParams(runMode, cloud) {
     def hasLocalGenomes = (params.genomes_dir != null && params.genomes_dir.toString().trim() != '')
     def hasGtdb = (params.gtdb_syldb != null && params.gtdb_syldb.toString().trim() != '')
     def hasDeNovo = hasLocalGenomes || hasGtdb
-    def hasMgnify = (params.mgnify_dir != null || params.mgnify_manifest != null)
+    def hasMgnify = (params.mgnify_dir != null || params.mgnify_manifest != null || params.mgnify_catalogues != null)
     if( !hasDeNovo && !hasMgnify ) {
-      throw new IllegalArgumentException("Missing genome inputs when running in mode '${runMode}': supply --genomes_dir, --mgnify_dir, --mgnify_manifest, or --gtdb_syldb.")
+      throw new IllegalArgumentException("Missing genome inputs when running in mode '${runMode}': supply --genomes_dir, --mgnify_dir, --mgnify_manifest, --mgnify_catalogues, or --gtdb_syldb.")
     }
     if( hasGtdb ) {
       def syldbPath = file(canonicalLocalLocator(params.gtdb_syldb), glob: false)
@@ -715,7 +781,7 @@ workflow build_phase {
     hasLocalGenomes = (genomes_dir != null && genomes_dir.toString().trim() != '')
     hasGtdb = (!cloud && params.gtdb_syldb != null && params.gtdb_syldb.toString().trim() != '')
     hasDeNovo = hasLocalGenomes || hasGtdb
-    hasMgnify = (!cloud && (params.mgnify_dir != null || params.mgnify_manifest != null))
+    hasMgnify = (!cloud && (params.mgnify_dir != null || params.mgnify_manifest != null || params.mgnify_catalogues != null))
 
     if( hasLocalGenomes ) {
       genomesRoot = stripTrailingSlashes(genomes_dir)
@@ -733,23 +799,43 @@ workflow build_phase {
     }
 
     if( hasMgnify ) {
-      mgDirPath = params.mgnify_dir ? file(canonicalLocalLocator(params.mgnify_dir), checkIfExists: true, glob: false) : null
-      mgManifestPath = params.mgnify_manifest ? file(canonicalLocalLocator(params.mgnify_manifest), checkIfExists: true, glob: false) : null
-      mgManifestFiles = mgManifestPath ? collectMgnifyManifestFiles(mgManifestPath) : []
       mgMetaPath = params.mgnify_metadata ? file(canonicalLocalLocator(params.mgnify_metadata), checkIfExists: true, glob: false) : null
-      mgInputRev = (mgDirPath
-        ? computeDirRevision(mgDirPath, 0, params.full_db_checksum == true)
-        : (computeDirRevision(mgManifestPath, 0, params.full_db_checksum == true) +
-           mgManifestFiles.collectMany { f -> computeDirRevision(f, 0, params.full_db_checksum == true) })) +
-        (mgMetaPath ? computeDirRevision(mgMetaPath, 0, params.full_db_checksum == true) : [])
-      mgnify_out = INGEST_MGNIFY(
-        channel.value(mgDirPath),
-        channel.value(mgManifestPath),
-        channel.value(mgManifestFiles),
-        channel.value(mgMetaPath),
-        channel.value(mgInputRev),
-        channel.value(!skip_checkm2)
-      )
+      if( params.mgnify_catalogues != null ) {
+        mgCataloguesNorm = normalizeMgnifyCatalogues(params.mgnify_catalogues)
+        mgCacheDir = params.mgnify_cache_dir ? canonicalLocalLocator(params.mgnify_cache_dir) : "${projectDir}/databases/mgnify"
+        mgBaseUrl = (env('TETHYS_MGNIFY_BASE_URL') ?: 'https://ftp.ebi.ac.uk/pub/databases/metagenomics/mgnify_genomes').toString().trim()
+        mgFetchOut = FETCH_MGNIFY_CATALOGUES(
+          channel.value(mgCataloguesNorm),
+          channel.value(mgCacheDir),
+          channel.value(!skip_checkm2),
+          channel.value(mgBaseUrl)
+        )
+        mgnify_out = INGEST_MGNIFY(
+          mgFetchOut.map { rec -> rec.catalogues_dir },
+          channel.value(null),
+          channel.value([]),
+          mgMetaPath ? channel.value(mgMetaPath) : mgFetchOut.map { rec -> rec.metadata },
+          channel.value(mgMetaPath ? computeDirRevision(mgMetaPath, 0, params.full_db_checksum == true) : []),
+          channel.value(!skip_checkm2)
+        )
+      } else {
+        mgDirPath = params.mgnify_dir ? file(canonicalLocalLocator(params.mgnify_dir), checkIfExists: true, glob: false) : null
+        mgManifestPath = params.mgnify_manifest ? file(canonicalLocalLocator(params.mgnify_manifest), checkIfExists: true, glob: false) : null
+        mgManifestFiles = mgManifestPath ? collectMgnifyManifestFiles(mgManifestPath) : []
+        mgInputRev = (mgDirPath
+          ? computeDirRevision(mgDirPath, 0, params.full_db_checksum == true)
+          : (computeDirRevision(mgManifestPath, 0, params.full_db_checksum == true) +
+             mgManifestFiles.collectMany { f -> computeDirRevision(f, 0, params.full_db_checksum == true) })) +
+          (mgMetaPath ? computeDirRevision(mgMetaPath, 0, params.full_db_checksum == true) : [])
+        mgnify_out = INGEST_MGNIFY(
+          channel.value(mgDirPath),
+          channel.value(mgManifestPath),
+          channel.value(mgManifestFiles),
+          channel.value(mgMetaPath),
+          channel.value(mgInputRev),
+          channel.value(!skip_checkm2)
+        )
+      }
       mgnifyAssemblies = mgnify_out.map { rec ->
         def inv = new groovy.json.JsonSlurper().parse(rec.inventory)
         inv.genomes.collect { g -> rec.out_dir.resolve(g.assembly) }.sort { a, b -> a.name <=> b.name }
@@ -1266,6 +1352,8 @@ def checkBatchInputs(runMode) {
   if( params.full_db_checksum ) { unsupportedV11.add('--full_db_checksum') }
   if( params.mgnify_dir != null ) { unsupportedV11.add('--mgnify_dir') }
   if( params.mgnify_manifest != null ) { unsupportedV11.add('--mgnify_manifest') }
+  if( params.mgnify_catalogues != null ) { unsupportedV11.add('--mgnify_catalogues') }
+  if( params.mgnify_cache_dir != null ) { unsupportedV11.add('--mgnify_cache_dir') }
   if( params.mgnify_metadata != null ) { unsupportedV11.add('--mgnify_metadata') }
   if( params.allow_mixed_annotations ) { unsupportedV11.add('--allow_mixed_annotations') }
   if( params.gtdb_syldb != null ) { unsupportedV11.add('--gtdb_syldb') }
