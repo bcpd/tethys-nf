@@ -123,6 +123,100 @@ class MgnifyIngestCliTests(unittest.TestCase):
             self.assertEqual(prov["n_genomes"], 2)
             self.assertEqual(prov["n_zero_ko_genomes"], 1)
 
+    def test_ingest_dir_handles_combined_prok_and_euk_species_catalogues_and_companion_files(self):
+        """Mixed prokaryotic + eukaryotic EBI species_catalogue layout under one --mgnify_dir."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            root = tmp / "mgnify_combined"
+
+            # 1) Prokaryotic species rep with EBI v2.5 companion files (uncompressed)
+            prok_dir = root / "human-skin" / "species_catalogue" / "MGYG0005142" / "MGYG000514283" / "genome"
+            prok_dir.mkdir(parents=True)
+            (prok_dir / "MGYG000514283.fna").write_text(">p1\nATGAAATTTGGG\n", encoding="utf-8")
+            (prok_dir / "MGYG000514283.gff").write_text(
+                "##gff-version 3\n"
+                "p1\tProdigal\tCDS\t1\t9\t.\t+\t0\tID=MGYG000514283_00001;locus_tag=MGYG000514283_00001\n",
+                encoding="utf-8",
+            )
+            (prok_dir / "MGYG000514283_eggNOG.tsv").write_text(
+                "#query\tseed_ortholog\tKEGG_ko\nMGYG000514283_00001\ts1\tko:K00600\n",
+                encoding="utf-8",
+            )
+            (prok_dir / "MGYG000514283.faa").write_text(">MGYG000514283_00001\nMKF\n", encoding="utf-8")
+            # Real EBI prokaryotic companion files that MUST be ignored
+            for extra in (
+                "MGYG000514283_rRNAs.fasta",
+                "MGYG000514283_antismash.gff",
+                "MGYG000514283_crisprcasfinder.gff",
+                "MGYG000514283_dbcan.gff",
+                "MGYG000514283_defense_finder.gff",
+                "MGYG000514283_gecco.gff",
+                "MGYG000514283_mobilome.gff",
+                "MGYG000514283_sanntis.gff",
+            ):
+                (prok_dir / extra).write_text("ignored\n", encoding="utf-8")
+
+            # 2) Eukaryotic species rep (BRAKER/AUGUSTUS multi-exon CDSs with per-exon IDs and shared Parent=*.t1)
+            # Contig e1 (len 24):
+            #   + strand gene .t1: exon1=1..3 (ATG) + intron 4..6 (NNN) + exon2=7..9 (CCC) -> ATGCC C => ATGCCC
+            #   - strand gene .t2: exon1=10..12 (TTT) + intron 13..15 (NNN) + exon2=16..18 (CAT)
+            #                      transcript order (descending): revcomp(16..18=CAT -> ATG) + revcomp(10..12=TTT -> AAA) = ATGAAA
+            euk_dir = root / "human-skin-eukaryotes" / "species_catalogue" / "MGYG0005359" / "MGYG000535940" / "genome"
+            _write_gz(euk_dir / "MGYG000535940.fna.gz", ">e1\nATGNNNCCCTTTNNNCATGGGGGG\n")
+            _write_gz(
+                euk_dir / "MGYG000535940.gff.gz",
+                "##gff-version 3\n"
+                "e1\tAUGUSTUS\tgene\t1\t9\t.\t+\t.\tID=MGYG000535940_00001\n"
+                "e1\tAUGUSTUS\tmRNA\t1\t9\t1\t+\t.\tID=MGYG000535940_00001.t1;Parent=MGYG000535940_00001\n"
+                "e1\tAUGUSTUS\tCDS\t1\t3\t1\t+\t0\tID=MGYG000535940_00001.t1.CDS1;Parent=MGYG000535940_00001.t1\n"
+                "e1\tAUGUSTUS\tCDS\t7\t9\t1\t+\t0\tID=MGYG000535940_00001.t1.CDS2;Parent=MGYG000535940_00001.t1\n"
+                "e1\tAUGUSTUS\tgene\t10\t18\t.\t-\t.\tID=MGYG000535940_00002\n"
+                "e1\tAUGUSTUS\tmRNA\t10\t18\t1\t-\t.\tID=MGYG000535940_00002.t1;Parent=MGYG000535940_00002\n"
+                "e1\tAUGUSTUS\tCDS\t10\t12\t1\t-\t0\tID=MGYG000535940_00002.t1.CDS1;Parent=MGYG000535940_00002.t1\n"
+                "e1\tAUGUSTUS\tCDS\t16\t18\t1\t-\t0\tID=MGYG000535940_00002.t1.CDS2;Parent=MGYG000535940_00002.t1\n",
+            )
+            _write_gz(
+                euk_dir / "MGYG000535940_eggNOG.tsv.gz",
+                "#query\tseed_ortholog\tKEGG_ko\n"
+                "MGYG000535940_00001.t1\ts1\tko:K17769\n"
+                "MGYG000535940_00002.t1\ts2\tko:K11322\n",
+            )
+            _write_gz(
+                euk_dir / "MGYG000535940.faa.gz",
+                ">MGYG000535940_00001.t1\nMP\n>MGYG000535940_00002.t1\nMK\n",
+            )
+            # Real EBI eukaryotic companion files that MUST be ignored
+            for extra in (
+                "MGYG000535940_rRNAs.fasta.gz",
+                "MGYG000535940_braker.gff.gz",
+                "MGYG000535940_metaeuk.gff.gz",
+                "MGYG000535940_dbcan.gff.gz",
+            ):
+                _write_gz(euk_dir / extra, "ignored\n")
+
+            out_dir = tmp / "out"
+            proc = self._run_ingest("--mgnify_dir", str(root), "--require_faa", "-o", str(out_dir))
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(
+                sorted(p.name for p in (out_dir / "assemblies").iterdir()),
+                ["MGYG000514283.fna", "MGYG000535940.fna"],
+            )
+            euk_ffn = (out_dir / "cds" / "MGYG000535940.ffn").read_text(encoding="utf-8")
+            self.assertEqual(
+                euk_ffn,
+                ">MGYG000535940_00001.t1\nATGCCC\n>MGYG000535940_00002.t1\nATGAAA\n",
+            )
+            with gzip.open(out_dir / "mgnify_annotations.tsv.gz", "rt", encoding="utf-8") as fh:
+                rows = [l.strip().split("\t") for l in fh if l.strip()]
+            self.assertEqual(
+                set(map(tuple, rows[1:])),
+                {
+                    ("MGYG000514283_00001", "K00600"),
+                    ("MGYG000535940_00001.t1", "K17769"),
+                    ("MGYG000535940_00002.t1", "K11322"),
+                },
+            )
+
     def test_ingest_manifest_supports_relative_paths_and_split_cds(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp = Path(tmpdir)
@@ -174,6 +268,24 @@ class MgnifyIngestCliTests(unittest.TestCase):
             p_bad_faa = self._run_ingest("--mgnify_manifest", str(bad_mf), "-o", str(tmp / "out_bad_faa"))
             self.assertNotEqual(p_bad_faa.returncode, 0)
             self.assertIn("do not match CDS", p_bad_faa.stderr)
+
+            # Superset .faa (contains every extracted CDS plus extra .faa-only proteins,
+            # as seen in real EBI skin genomes) must warn on stderr and succeed
+            (data / "superset.faa").write_text(
+                ">LT_001\nMKT*\n>EXTRA_ONLY_IN_FAA\nMGG*\n", encoding="utf-8"
+            )
+            sup_mf = tmp / "sup_faa.csv"
+            sup_mf.write_text(
+                "genome_id,assembly,eggnog_tsv,gff,ffn,faa\n"
+                "MGYG010,bundle/g1.fna,bundle/g1_eggNOG.tsv,bundle/g1.gff,,bundle/superset.faa\n",
+                encoding="utf-8",
+            )
+            p_sup_faa = self._run_ingest(
+                "--mgnify_manifest", str(sup_mf), "--require_faa", "-o", str(tmp / "out_sup_faa")
+            )
+            self.assertEqual(p_sup_faa.returncode, 0, msg=p_sup_faa.stderr)
+            self.assertIn("extra protein(s)", p_sup_faa.stderr)
+            self.assertTrue((tmp / "out_sup_faa" / "faa" / "MGYG010.faa").is_file())
 
             # GFF3 phase '.' and overlapping split CDS must be rejected
             (data / "bad_phase.gff").write_text(

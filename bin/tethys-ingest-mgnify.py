@@ -9,6 +9,7 @@ import gzip
 import json
 import re
 import shutil
+import sys
 import urllib.parse
 from collections import defaultdict
 from dataclasses import dataclass
@@ -24,9 +25,15 @@ _IUPAC_COMPLEMENT = str.maketrans(
     "TGCAYRSWMKVHDBNtgcayrswmkvhdbn",
 )
 
-# Exact bundle filename matchers (explicitly exclude EBI *_rRNA, *_pan-genome, *_prokka, etc.)
+# Exact bundle filename matchers (explicitly exclude EBI companion files such as
+# *_rRNAs.fasta*, *_pan-genome*, *_antismash.gff*, *_braker.gff*, *_metaeuk.gff*, etc.)
 _ASM_RE = re.compile(r"^(.+?)\.(fna|fa|fasta)(\.gz)?$", re.IGNORECASE)
-_EXCLUDED_STEM_RE = re.compile(r"(?:_rRNA|_pan-genome|_pangenome|_prokka|_cds|_genes)$", re.IGNORECASE)
+_EXCLUDED_STEM_RE = re.compile(
+    r"(?:_rRNAs?|_pan-genome|_pangenome|_prokka|_cds|_genes"
+    r"|_antismash|_crisprcasfinder|_dbcan|_defense_finder|_gecco"
+    r"|_mobilome|_sanntis|_braker|_metaeuk)$",
+    re.IGNORECASE,
+)
 _FFN_RE = re.compile(r"^(.+?)\.ffn(\.gz)?$", re.IGNORECASE)
 _GFF_RE = re.compile(r"^(.+?)\.gff3?(\.gz)?$", re.IGNORECASE)
 _FAA_RE = re.compile(r"^(.+?)\.faa(\.gz)?$", re.IGNORECASE)
@@ -94,11 +101,13 @@ def _extract_cds_from_gff3(
     ko_queries: set[str],
     genome_id: str,
 ) -> list[tuple[str, str]]:
-    """Extract CDS nucleotide sequences from GFF3 + assembly contigs with IUPAC revcomp and split-CDS assembly."""
-    # Group CDS parts by explicit namespace so ID=x and locus_tag=x on distinct features never merge
-    grouped: dict[tuple[str, str], list[tuple[str, int, int, str, str, dict[str, str]]]] = defaultdict(list)
-    order: list[tuple[str, str]] = []
+    """Extract CDS nucleotide sequences from GFF3 + assembly contigs with IUPAC revcomp and split-CDS assembly.
 
+    Supports both prokaryotic GFF3s (CDS grouped by shared ID or locus_tag) and eukaryotic
+    multi-exon GFF3s (such as EBI MGnify BRAKER/AUGUSTUS/MetaEuk annotations, where CDS exons
+    have distinct per-exon IDs and share a transcript Parent= matching eggNOG/FAA IDs).
+    """
+    raw_rows: list[tuple[int, str, int, int, str, str, dict[str, str]]] = []
     with open_text_maybe_gz(gff_path) as fh:
         for line_no, raw in enumerate(fh, start=1):
             line = raw.rstrip("\r\n")
@@ -127,12 +136,61 @@ def _extract_cds_from_gff3(
                     f"at line {line_no} in {gff_path}"
                 )
             attrs = _parse_gff3_attrs(cols[8])
-            for attr_key in ("ID", "locus_tag"):
+            for attr_key in ("ID", "locus_tag", "Parent"):
                 val = attrs.get(attr_key)
                 if val is not None and any(ch.isspace() for ch in val):
                     raise ValueError(
                         f"Whitespace in decoded GFF3 {attr_key}={val!r} at line {line_no} in {gff_path}"
                     )
+            raw_rows.append((line_no, seqid, start, end, strand, phase, attrs))
+
+    if not raw_rows:
+        if ko_queries:
+            raise ValueError(
+                f"Genome '{genome_id}' has {len(ko_queries)} KO-annotated queries in eggNOG TSV "
+                f"but 0 CDS features in {gff_path}"
+            )
+        return []
+
+    # Detect eukaryotic multi-exon GFF3s where CDS exons carry distinct per-exon IDs under a shared Parent transcript.
+    all_have_parent = all(bool(r[6].get("Parent")) for r in raw_rows)
+    parent_to_ids: dict[str, set[str]] = defaultdict(set)
+    parent_set: set[str] = set()
+    raw_id_set: set[str] = set()
+    raw_lt_set: set[str] = set()
+    for _, _, _, _, _, _, attrs in raw_rows:
+        if attrs.get("ID"):
+            raw_id_set.add(attrs["ID"])
+        if attrs.get("locus_tag"):
+            raw_lt_set.add(attrs["locus_tag"])
+        if attrs.get("Parent"):
+            for p_id in (tok.strip() for tok in attrs["Parent"].split(",") if tok.strip()):
+                parent_set.add(p_id)
+                if attrs.get("ID"):
+                    parent_to_ids[p_id].add(attrs["ID"])
+
+    has_multi_exon_parent = all_have_parent and any(len(ids) > 1 for ids in parent_to_ids.values())
+    ko_matches_parent_only = (
+        bool(ko_queries)
+        and all_have_parent
+        and not ko_queries.issubset(raw_id_set)
+        and not ko_queries.issubset(raw_lt_set)
+        and ko_queries.issubset(parent_set)
+    )
+    group_by_parent = has_multi_exon_parent or ko_matches_parent_only
+
+    # Group CDS parts by explicit namespace so ID=x and locus_tag=x on distinct features never merge
+    grouped: dict[tuple[str, str], list[tuple[str, int, int, str, str, dict[str, str]]]] = defaultdict(list)
+    order: list[tuple[str, str]] = []
+    for line_no, seqid, start, end, strand, phase, attrs in raw_rows:
+        if group_by_parent:
+            parents = [tok.strip() for tok in attrs["Parent"].split(",") if tok.strip()]
+            for p_id in parents:
+                group_key = ("Parent", p_id)
+                if group_key not in grouped:
+                    order.append(group_key)
+                grouped[group_key].append((seqid, start, end, strand, phase, attrs))
+        else:
             if attrs.get("ID"):
                 group_key = ("ID", attrs["ID"])
             elif attrs.get("locus_tag"):
@@ -143,16 +201,8 @@ def _extract_cds_from_gff3(
                 order.append(group_key)
             grouped[group_key].append((seqid, start, end, strand, phase, attrs))
 
-    if not order:
-        if ko_queries:
-            raise ValueError(
-                f"Genome '{genome_id}' has {len(ko_queries)} KO-annotated queries in eggNOG TSV "
-                f"but 0 CDS features in {gff_path}"
-            )
-        return []
-
-    # Assemble sequences per CDS group and collect candidate ID / locus_tag names
-    assembled: list[tuple[str | None, str | None, str]] = []
+    # Assemble sequences per CDS group and collect candidate ID / locus_tag / Parent names
+    assembled: list[tuple[str | None, str | None, str | None, str]] = []
     for key in order:
         parts = grouped[key]
         seqids = {p[0] for p in parts}
@@ -183,24 +233,47 @@ def _extract_cds_from_gff3(
         for _, s, e, _, _, _ in parts_sorted:
             sub = contig_seq[s - 1 : e]
             pieces.append(_revcomp(sub) if strand == "-" else sub)
-        part_ids = {p[5].get("ID") for p in parts if p[5].get("ID")}
-        part_lts = {p[5].get("locus_tag") for p in parts if p[5].get("locus_tag")}
-        part_parents = {p[5].get("Parent") for p in parts if p[5].get("Parent")}
-        if len(part_ids) > 1 or len(part_lts) > 1 or len(part_parents) > 1:
+        if group_by_parent:
+            assembled.append((None, None, key[1], "".join(pieces)))
+        else:
+            part_ids = {p[5].get("ID") for p in parts if p[5].get("ID")}
+            part_lts = {p[5].get("locus_tag") for p in parts if p[5].get("locus_tag")}
+            part_parents = {p[5].get("Parent") for p in parts if p[5].get("Parent")}
+            if len(part_ids) > 1 or len(part_lts) > 1 or len(part_parents) > 1:
+                raise ValueError(
+                    f"Conflicting ID/locus_tag/Parent attributes across split CDS parts for '{key[1]}' in {gff_path}; "
+                    "supply --ffn directly"
+                )
+            assembled.append((next(iter(part_ids), None), next(iter(part_lts), None), None, "".join(pieces)))
+
+    if group_by_parent:
+        parent_names = [a[2] for a in assembled]
+        parent_name_set = {x for x in parent_names if x}
+        if ko_queries and not ko_queries.issubset(parent_name_set):
+            missing_p = sorted(ko_queries - parent_name_set)[:5]
             raise ValueError(
-                f"Conflicting ID/locus_tag/Parent attributes across split CDS parts for '{key[1]}' in {gff_path}; "
-                "supply --ffn directly"
+                f"Could not map all eggNOG KO queries to GFF3 Parent transcripts for '{genome_id}' "
+                f"(unmatched by Parent: {missing_p})"
             )
-        assembled.append((next(iter(part_ids), None), next(iter(part_lts), None), "".join(pieces)))
+        records: list[tuple[str, str]] = []
+        seen_p: set[str] = set()
+        for _, _, pid, seq in assembled:
+            if not pid:
+                raise ValueError(f"CDS feature missing Parent identifier in {gff_path}")
+            if pid in seen_p:
+                raise ValueError(f"Duplicate CDS Parent ID '{pid}' extracted from {gff_path}")
+            seen_p.add(pid)
+            records.append((pid, seq))
+        return records
 
     # O(N) detection of cross-feature ID/locus_tag alias collisions (feature A ID == feature B locus_tag)
     id_to_idx: dict[str, int] = {}
-    for idx, (cid, _, _) in enumerate(assembled):
+    for idx, (cid, _, _, _) in enumerate(assembled):
         if cid:
             if cid in id_to_idx:
                 raise ValueError(f"Duplicate GFF3 CDS ID '{cid}' in {gff_path}")
             id_to_idx[cid] = idx
-    for idx, (cid, lt, _) in enumerate(assembled):
+    for idx, (cid, lt, _, _) in enumerate(assembled):
         if lt and lt in id_to_idx and id_to_idx[lt] != idx:
             raise ValueError(
                 f"Ambiguous GFF3 ID/locus_tag collision on '{lt}' across distinct CDS features in {gff_path}"
@@ -237,9 +310,9 @@ def _extract_cds_from_gff3(
         else:
             raise ValueError(f"GFF3 CDS features lack unique ID or locus_tag identifiers in {gff_path}")
 
-    records: list[tuple[str, str]] = []
+    records = []
     seen: set[str] = set()
-    for cid, lt, seq in assembled:
+    for cid, lt, _, seq in assembled:
         name = (lt if use_locus_tag else cid) or cid or lt
         if not name:
             raise ValueError(f"CDS feature missing ID/locus_tag in {gff_path}")
@@ -489,12 +562,18 @@ def main(argv: list[str] | None = None) -> None:
             if not faa_ids:
                 raise ValueError(f"MGnify protein FASTA contains 0 records for '{gid}': {bundle.faa}")
             cds_id_set = set(cds_ids)
-            if faa_ids != cds_id_set:
-                only_faa = sorted(faa_ids - cds_id_set)[:5]
-                only_cds = sorted(cds_id_set - faa_ids)[:5]
+            only_cds = sorted(cds_id_set - faa_ids)
+            only_faa = sorted(faa_ids - cds_id_set)
+            if only_cds:
                 raise ValueError(
                     f"MGnify .faa protein IDs do not match CDS gene inventory for '{gid}' "
-                    f"(only in .faa: {only_faa}; only in CDS: {only_cds})"
+                    f"(missing from .faa: {only_cds[:5]}; only in .faa: {only_faa[:5]})"
+                )
+            if only_faa:
+                print(
+                    f"WARNING: MGnify .faa for '{gid}' has {len(only_faa)} extra protein(s) absent from "
+                    f"extracted CDS (e.g. {only_faa[:5]}); retaining full .faa for QC.",
+                    file=sys.stderr,
                 )
             dst_faa_rel = f"faa/{gid}.faa"
         elif args.require_faa:
