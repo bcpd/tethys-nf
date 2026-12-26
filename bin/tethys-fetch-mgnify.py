@@ -67,7 +67,7 @@ def normalize_catalogue_spec(raw: str) -> str:
         if not m:
             raise ValueError(
                 f"Invalid MGnify catalogue identifier {raw!r}. "
-                "Use '<biome>/<version>' (e.g. 'human-skin/v1.0'), web slug (e.g. 'human-skin-v1-0'), "
+                "Use '<biome>/<version>' (e.g. 'human-skin/v1.0'), catalogue ID (e.g. 'human-skin-v1-0'), "
                 "or an EBI MGnify catalogue URL."
             )
         biome, ver_slug = m.group(1), m.group(2)

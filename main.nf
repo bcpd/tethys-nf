@@ -564,7 +564,7 @@ def normalizeMgnifyCatalogues(rawValue) {
     if( !tok.contains('/') ) {
       def m = (tok =~ /^([A-Za-z0-9][A-Za-z0-9._-]*)-(v\d+(?:-\d+)*)$/)
       if( !m.matches() ) {
-        throw new IllegalArgumentException("Invalid --mgnify_catalogues entry '${part.trim()}'. Use '<biome>/<version>' (e.g. 'human-skin/v1.0'), web slug (e.g. 'human-skin-v1-0'), or an EBI MGnify URL.")
+        throw new IllegalArgumentException("Invalid --mgnify_catalogues entry '${part.trim()}'. Use '<biome>/<version>' (e.g. 'human-skin/v1.0'), catalogue ID (e.g. 'human-skin-v1-0'), or an EBI MGnify URL.")
       }
       tok = "${m.group(1)}/${m.group(2).replace('-', '.')}"
     }
