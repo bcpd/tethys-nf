@@ -54,13 +54,26 @@ def find_profile_tables(profiling_directory, filename):
 
 def _parse_feature_set(value):
     value = value.strip()
-    if not value:
+    if not value or value == "set()":
         return set()
     if value.startswith("{") or value.startswith("[") or value.startswith("("):
-        parsed = ast.literal_eval(value)
+        try:
+            parsed = ast.literal_eval(value)
+        except (ValueError, SyntaxError) as exc:
+            raise ValueError(f"Malformed feature collection in annotations: {value!r}") from exc
         if isinstance(parsed, str):
-            return {parsed}
-        return set(parsed)
+            tok = parsed.strip()
+            return {tok} if tok else set()
+        if isinstance(parsed, (set, frozenset, list, tuple)):
+            out = set()
+            for item in parsed:
+                if not isinstance(item, str) or not item.strip():
+                    raise ValueError(
+                        f"Feature collection in annotations must contain non-empty strings, got {value!r}"
+                    )
+                out.add(item.strip())
+            return out
+        raise ValueError(f"Unsupported feature collection type in annotations: {value!r}")
     return {value}
 
 
@@ -87,11 +100,15 @@ def read_annotations(filepath, format="pykofamsearch"):
 
             if format in {"pykofamsearch", "pyhmmsearch"}:
                 if len(fields) >= 2:
-                    gene_to_features[fields[0]].add(fields[1])
+                    feat = fields[1].strip()
+                    if feat:
+                        gene_to_features[fields[0]].add(feat)
             elif format in reformatted:
                 if len(fields) >= 2:
-                    gene_to_features[fields[0]].update(_parse_feature_set(fields[1]))
+                    parsed = _parse_feature_set(fields[1])
+                    if parsed:
+                        gene_to_features[fields[0]].update(parsed)
             else:
                 raise ValueError(f"Unsupported annotation format: {format}")
 
-    return {gene: set(features) for gene, features in gene_to_features.items()}
+    return {gene: set(features) for gene, features in gene_to_features.items() if features}
