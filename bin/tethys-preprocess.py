@@ -46,8 +46,9 @@ def main(args=None):
                        choices={"pykofamsearch", "pyhmmsearch", "pykofamsearch-reformatted", "pyhmmsearch-reformatted", "custom"},
                        help = "Annotation format. [Default: pykofamsearch]")
     parser.add_argument("-o","--output_directory", type=str, help = "path/to/output_directory/ output directory that includes feature_mapping.tsv, genomes.tsv, and cds.fasta")
-    parser.add_argument("--annotation_metadata", type=str, default=None, help = "Optional annotation_metadata.json to validate and stage into output_directory before MD5 hashing")
-    parser.add_argument("--strict_annotations", action="store_true", help = "Fail if any gene in --annotations does not match a CDS sequence in --input")
+    parser.add_argument("--annotation_metadata", type=str, default=None, help="Optional annotation_metadata.json to validate and stage into output_directory before MD5 hashing")
+    parser.add_argument("--strict_annotations", action="store_true", help="Fail if any gene in --annotations does not match a CDS sequence in --input")
+    parser.add_argument("--index_all_cds", action="store_true", help="Index all predicted CDSs (including unannotated CDSs with empty feature set) in cds.fasta.gz and feature_mapping.tsv.gz")
 
     opts = parser.parse_args()
     opts.script_directory  = script_directory
@@ -92,6 +93,9 @@ def main(args=None):
     gene_to_features = read_annotations(opts.annotations, format=opts.annotation_format)
 
     cds_identifiers = set()
+    cds_order = []
+    annotated_cds_count = 0
+    unannotated_cds_count = 0
     gene_to_genome = dict()
     seen_all_genes = dict()
     with open_file_writer(os.path.join(opts.output_directory, "cds.fasta.gz")) as f:
@@ -108,12 +112,18 @@ def main(args=None):
                         f"Duplicate CDS gene ID '{id_gene}' across genomes '{prev_genome}' and '{id_genome}'"
                     )
                 seen_all_genes[id_gene] = id_genome
-                if id_gene in gene_to_features:
-                    feature_set = gene_to_features[id_gene]
+                has_features = id_gene in gene_to_features
+                if has_features or opts.index_all_cds:
+                    feature_set = gene_to_features[id_gene] if has_features else set()
                     print(">%s [id_genome=%s][features=%s]\n%s" % (id_gene, id_genome, feature_set, seq), file=f)
                     cds_identifiers.add(id_gene)
+                    cds_order.append(id_gene)
                     gene_to_genome[id_gene] = id_genome
-    
+                    if has_features:
+                        annotated_cds_count += 1
+                    else:
+                        unannotated_cds_count += 1
+
     genes_missing_cds_sequences = set(gene_to_features.keys()) - cds_identifiers
     if genes_missing_cds_sequences:
         logger.warning(f"Number of genes in --annotations that do not have sequences from --input: {len(genes_missing_cds_sequences)}")
@@ -128,30 +138,39 @@ def main(args=None):
             )
 
     if not cds_identifiers:
+        if opts.index_all_cds:
+            raise IndexError("None of the input genomes contained any CDS sequences")
         raise IndexError("None of the CDS identifiers had protein representatives in --annotations")
 
-    logger.info(f"Number of CDS sequences with features: {len(cds_identifiers)}")
+    if opts.index_all_cds:
+        logger.info(
+            f"Number of CDS sequences indexed (--index_all_cds): {len(cds_identifiers)} "
+            f"(annotated={annotated_cds_count}, unannotated={unannotated_cds_count})"
+        )
+    else:
+        logger.info(f"Number of CDS sequences with features: {len(cds_identifiers)}")
 
     feature_mapping_filepath = os.path.join(opts.output_directory, "feature_mapping.tsv.gz")
     logger.info(f"Building feature mappings: {feature_mapping_filepath}")
 
     f_feature_mapping = open_file_writer(feature_mapping_filepath)
     genomes_with_features = set()
+    genes_to_write = cds_order if opts.index_all_cds else [g for g in gene_to_features.keys() if g in cds_identifiers]
     if genome_to_genomecluster:
-        for id_gene, feature_set in tqdm(gene_to_features.items(), desc=f"Writing feature mapping table [Genome_Clusters = True]"):
-            if id_gene in cds_identifiers:
-                id_genome = gene_to_genome[id_gene]
-                id_genome_cluster = genome_to_genomecluster[id_genome]
-                fields = [id_gene, feature_set, id_genome, id_genome_cluster]
-                print(*fields, sep="\t", file=f_feature_mapping)  
-                genomes_with_features.add(id_genome)
+        for id_gene in tqdm(genes_to_write, desc="Writing feature mapping table [Genome_Clusters = True]"):
+            feature_val = gene_to_features[id_gene] if id_gene in gene_to_features else []
+            id_genome = gene_to_genome[id_gene]
+            id_genome_cluster = genome_to_genomecluster[id_genome]
+            fields = [id_gene, feature_val, id_genome, id_genome_cluster]
+            print(*fields, sep="\t", file=f_feature_mapping)
+            genomes_with_features.add(id_genome)
     else:
-        for id_gene, feature_set in tqdm(gene_to_features.items(), desc=f"Writing feature mapping table [Genome_Clusters = False]"):
-            if id_gene in cds_identifiers:
-                id_genome = gene_to_genome[id_gene]
-                fields = [id_gene, feature_set, id_genome]
-                print(*fields, sep="\t", file=f_feature_mapping) 
-                genomes_with_features.add(id_genome)
+        for id_gene in tqdm(genes_to_write, desc="Writing feature mapping table [Genome_Clusters = False]"):
+            feature_val = gene_to_features[id_gene] if id_gene in gene_to_features else []
+            id_genome = gene_to_genome[id_gene]
+            fields = [id_gene, feature_val, id_genome]
+            print(*fields, sep="\t", file=f_feature_mapping)
+            genomes_with_features.add(id_genome)
 
     f_feature_mapping.close()
 
@@ -178,6 +197,7 @@ def main(args=None):
             parsed_meta = json.load(mf)
         if not isinstance(parsed_meta, dict):
             raise ValueError("--annotation_metadata must contain a JSON object")
+        parsed_meta["cds_indexing_mode"] = "all_cds" if opts.index_all_cds else "annotated_only"
         meta_dst = os.path.join(opts.output_directory, "annotation_metadata.json")
         logger.info(f"Writing annotation provenance metadata: {meta_dst}")
         write_json(parsed_meta, meta_dst)

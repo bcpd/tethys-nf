@@ -50,6 +50,7 @@ params {
   mmseqs_cov_mode: Integer = 0
   annotation_chunk_size: Integer = 0
   record_annotation_provenance: Boolean = true
+  index_all_cds: Boolean = true
   full_db_checksum: Boolean = false
   mgnify_dir: String? = null
   mgnify_manifest: String? = null
@@ -1350,6 +1351,7 @@ def checkBatchInputs(runMode) {
   if( params.mmseqs_cov_mode != 0 ) { unsupportedV11.add('--mmseqs_cov_mode') }
   if( params.annotation_chunk_size != 0 ) { unsupportedV11.add('--annotation_chunk_size') }
   if( params.full_db_checksum ) { unsupportedV11.add('--full_db_checksum') }
+  if( !params.index_all_cds ) { /* legacy awsbatch uses frozen v1.0 annotated-only container */ }
   if( params.mgnify_dir != null ) { unsupportedV11.add('--mgnify_dir') }
   if( params.mgnify_manifest != null ) { unsupportedV11.add('--mgnify_manifest') }
   if( params.mgnify_catalogues != null ) { unsupportedV11.add('--mgnify_catalogues') }

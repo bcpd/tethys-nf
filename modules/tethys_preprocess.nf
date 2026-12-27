@@ -19,9 +19,11 @@ process TETHYS_PREPROCESS {
   preprocess: Path = file('build/tethys/preprocess')
 
   script:
+  def cloud = workflow.profile.tokenize(',').contains('awsbatch')
   def annFormat = annotation_metadata ? 'custom' : 'pykofamsearch'
   def metaArg = annotation_metadata ? "--annotation_metadata \"${annotation_metadata}\"" : ''
   def strictArg = (annotation_metadata && (params.annotation_backend == 'eggnog' || params.cluster_proteins || params.mgnify_dir != null || params.mgnify_manifest != null || params.mgnify_catalogues != null || params.gtdb_syldb != null)) ? '--strict_annotations' : ''
+  def allCdsArg = (!cloud && params.index_all_cds) ? '--index_all_cds' : ''
   """
   set -eu
   export PYTHONPATH="${projectDir}:\${PYTHONPATH:-}"
@@ -51,6 +53,7 @@ PY
     -o build/tethys/preprocess \
     --annotation_format ${annFormat} \
     ${metaArg} \
-    ${strictArg}
+    ${strictArg} \
+    ${allCdsArg}
   """
 }

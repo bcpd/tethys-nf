@@ -157,7 +157,9 @@ def validate_merge_inputs(
                         f"Strict provenance at {prov_path} requires a non-empty 'detection_policy'"
                     )
                 norm_policy = policy.strip() if isinstance(policy, str) and policy.strip() else None
-                provenance_entries.append((branch_name, sample_id, norm_index_id, norm_policy, prov_path, is_hex_digest))
+                raw_cds_mode = prov.get("cds_indexing_mode")
+                norm_cds_mode = raw_cds_mode.strip() if isinstance(raw_cds_mode, str) and raw_cds_mode.strip() else None
+                provenance_entries.append((branch_name, sample_id, norm_index_id, norm_policy, prov_path, is_hex_digest, norm_cds_mode))
 
     if require_provenance and missing_provenance:
         raise ValueError(
@@ -172,11 +174,14 @@ def validate_merge_inputs(
     if provenance_entries:
         index_ids = {entry[2] for entry in provenance_entries}
         if len(index_ids) > 1:
-            details = ", ".join(f"{b}:{s}={iid}" for b, s, iid, _, _, _ in provenance_entries)
+            details = ", ".join(f"{b}:{s}={iid}" for b, s, iid, _, _, _, _ in provenance_entries)
             raise ValueError(f"Mixed index identities across merged samples: {details}")
         policies = {entry[3] for entry in provenance_entries if entry[3] is not None}
         if len(policies) > 1:
             raise ValueError(f"Mixed detection policies across merged samples: {sorted(policies)}")
+        cds_modes = {entry[6] for entry in provenance_entries if entry[6] is not None}
+        if len(cds_modes) > 1:
+            raise ValueError(f"Mixed CDS indexing modes across merged samples: {sorted(cds_modes)}")
 
         if index_directory:
             md5_path = Path(index_directory) / "md5hashes.json"

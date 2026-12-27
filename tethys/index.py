@@ -37,12 +37,14 @@ SALMON_INDEX_REQUIRED_FILES: tuple[str, ...] = (
 MANIFEST_EXCLUDED_TOPLEVEL_DIRS: frozenset[str] = frozenset({"logs", "tmp"})
 
 
-def parse_feature_collection(raw: str, *, line_no: int | None = None) -> set[str]:
+def parse_feature_collection(raw: str, *, line_no: int | None = None, allow_empty: bool = False) -> set[str]:
     """Safely parse a serialized collection of feature strings without eval()."""
     loc = f" at line {line_no}" if line_no is not None else ""
     text = (raw or "").strip()
     if not text:
         raise ValueError(f"Empty feature collection{loc}")
+    if allow_empty and text == "set()":
+        return set()
     try:
         parsed = ast.literal_eval(text)
     except (ValueError, SyntaxError, TypeError, MemoryError, RecursionError) as exc:
@@ -52,6 +54,8 @@ def parse_feature_collection(raw: str, *, line_no: int | None = None) -> set[str
             f"Feature collection{loc} must be a set/list/tuple of strings, got {type(parsed).__name__}"
         )
     if not parsed:
+        if allow_empty:
+            return set()
         raise ValueError(f"Feature collection{loc} must not be empty")
     out: set[str] = set()
     for item in parsed:
@@ -313,6 +317,7 @@ def write_sample_provenance(
     branch: str,
     detection_policy: str = "legacy_gt_zero",
     pathway_engine: str | None = None,
+    cds_indexing_mode: str | None = None,
 ) -> Path:
     """Emit per-sample run_provenance.json referencing the index manifest SHA-256."""
     manifest_path = Path(index_directory) / "md5hashes.json"
@@ -328,6 +333,8 @@ def write_sample_provenance(
     }
     if pathway_engine:
         payload["pathway_engine"] = pathway_engine
+    if cds_indexing_mode:
+        payload["cds_indexing_mode"] = cds_indexing_mode
     out_path = Path(output_dir) / "run_provenance.json"
     out_path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     return out_path
@@ -429,7 +436,7 @@ def process_genomic_databases_and_check_inputs(fasta, feature_mapping, genomes, 
         contains_genome_cluster_mapping = len(fields) == 4
         if len(fields) == 3:
             id_gene, features, id_genome  = fields
-            gene_to_data[id_gene]["features"] = parse_feature_collection(features, line_no=1)
+            gene_to_data[id_gene]["features"] = parse_feature_collection(features, line_no=1, allow_empty=True)
             gene_to_data[id_gene]["id_genome"] = id_genome
             gene_to_data[id_gene]["id_genome_cluster"] = None
             genome_to_data[id_genome]["id_genome_cluster"] = None
@@ -437,13 +444,13 @@ def process_genomic_databases_and_check_inputs(fasta, feature_mapping, genomes, 
                 line = line.strip()
                 if line:
                     id_gene, features, id_genome = line.split("\t")
-                    gene_to_data[id_gene]["features"] = parse_feature_collection(features, line_no=line_no)
+                    gene_to_data[id_gene]["features"] = parse_feature_collection(features, line_no=line_no, allow_empty=True)
                     gene_to_data[id_gene]["id_genome"] = id_genome
                     gene_to_data[id_gene]["id_genome_cluster"] = None
                     genome_to_data[id_genome]["id_genome_cluster"] = None
         elif len(fields) == 4:
             id_gene, features, id_genome, id_genome_cluster  = fields
-            gene_to_data[id_gene]["features"] = parse_feature_collection(features, line_no=1)
+            gene_to_data[id_gene]["features"] = parse_feature_collection(features, line_no=1, allow_empty=True)
             gene_to_data[id_gene]["id_genome"] = id_genome
             gene_to_data[id_gene]["id_genome_cluster"] = id_genome_cluster
             genome_to_data[id_genome]["id_genome_cluster"] = id_genome_cluster
@@ -451,7 +458,7 @@ def process_genomic_databases_and_check_inputs(fasta, feature_mapping, genomes, 
                 line = line.strip()
                 if line:
                     id_gene, features, id_genome, id_genome_cluster = line.split("\t")
-                    gene_to_data[id_gene]["features"] = parse_feature_collection(features, line_no=line_no)
+                    gene_to_data[id_gene]["features"] = parse_feature_collection(features, line_no=line_no, allow_empty=True)
                     gene_to_data[id_gene]["id_genome"] = id_genome
                     gene_to_data[id_gene]["id_genome_cluster"] = id_genome_cluster
                     genome_to_data[id_genome]["id_genome_cluster"] = id_genome_cluster
@@ -469,9 +476,14 @@ def process_genomic_databases_and_check_inputs(fasta, feature_mapping, genomes, 
         if B_exclusive:
             msg += f"\nN={len(B_exclusive)} genes in --feature_mapping not in --fasta"
         logger.critical(msg); raise IndexError(msg)
+    n_annotated_genes = sum(1 for data in gene_to_data.values() if data["features"])
+    n_unannotated_genes = len(gene_to_data) - n_annotated_genes
     config["number_of_genes"] = len(genes_from_feature_mapping)
+    config["number_of_annotated_genes"] = n_annotated_genes
+    config["number_of_unannotated_genes"] = n_unannotated_genes
+    config["cds_indexing_mode"] = "all_cds" if n_unannotated_genes > 0 else "annotated_only"
     config["number_of_features"] = len(features_from_data)
-    config["feature_type_is_kegg_ortholog"] = True
+    config["feature_type_is_kegg_ortholog"] = bool(features_from_data)
     for id_feature in features_from_data:
         if not (id_feature.startswith("K") and len(id_feature)==6 and id_feature[1:].isnumeric()):
             config["feature_type_is_kegg_ortholog"] = False
