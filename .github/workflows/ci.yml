@@ -71,7 +71,8 @@ jobs:
       - name: Verify fresh Micromamba solve of environment.yml, envs/build.yml, and envs/tethys.yml
         shell: bash -el {0}
         run: |
-          micromamba create --dry-run -y -n tethys-unified -f environment.yml
+          micromamba create -y -n tethys-unified -f environment.yml
+          micromamba run -n tethys-unified python -c "import kegg_pathways_completeness, pyexeggutor, xarray, pyarrow, pyfastx; print('tethys-unified python OK')"
           micromamba create -y -n tethys-build -f envs/build.yml
           micromamba create -y -n tethys-runtime -f envs/tethys.yml
 
