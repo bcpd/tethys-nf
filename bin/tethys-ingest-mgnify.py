@@ -95,6 +95,23 @@ def _parse_gff3_attrs(attr_str: str) -> dict[str, str]:
     return attrs
 
 
+def _is_tolerable_gff_orphan_subset(ko_queries: set[str], target_set: set[str]) -> bool:
+    """Allow a tiny (<1%, min 100 KO genes) set of eggNOG KO queries absent from GFF3 CDS features.
+
+    Real EBI MGnify prokaryotic GFF3s occasionally omit 1-3 Prodigal CDSs (e.g. overlapping
+    rRNAs/ncRNAs filtered during GFF post-processing) that remain in *_eggNOG.tsv.
+    Truncated files, wrong ID namespaces, and small fixtures still fail fast.
+    """
+    if not ko_queries:
+        return True
+    missing = len(ko_queries - target_set)
+    if missing == 0:
+        return True
+    if len(ko_queries) < 100:
+        return False
+    return missing <= max(5, int(0.01 * len(ko_queries)))
+
+
 def _extract_cds_from_gff3(
     gff_path: Path,
     contigs: dict[str, str],
@@ -250,11 +267,19 @@ def _extract_cds_from_gff3(
         parent_names = [a[2] for a in assembled]
         parent_name_set = {x for x in parent_names if x}
         if ko_queries and not ko_queries.issubset(parent_name_set):
-            missing_p = sorted(ko_queries - parent_name_set)[:5]
-            raise ValueError(
-                f"Could not map all eggNOG KO queries to GFF3 Parent transcripts for '{genome_id}' "
-                f"(unmatched by Parent: {missing_p})"
-            )
+            missing_p_all = sorted(ko_queries - parent_name_set)
+            if _is_tolerable_gff_orphan_subset(ko_queries, parent_name_set):
+                print(
+                    f"WARNING: MGnify genome '{genome_id}' has {len(missing_p_all)}/{len(ko_queries)} "
+                    f"eggNOG KO query(ies) absent from GFF3 CDS Parent transcripts "
+                    f"(e.g. {missing_p_all[:5]}); omitting unextractable orphan KO rows.",
+                    file=sys.stderr,
+                )
+            else:
+                raise ValueError(
+                    f"Could not map all eggNOG KO queries to GFF3 Parent transcripts for '{genome_id}' "
+                    f"(unmatched by Parent: {missing_p_all[:5]})"
+                )
         records: list[tuple[str, str]] = []
         seen_p: set[str] = set()
         for _, _, pid, seq in assembled:
@@ -289,12 +314,28 @@ def _extract_cds_from_gff3(
 
     use_locus_tag = False
     if ko_queries:
-        id_ok = id_unique and ko_queries.issubset(id_set)
-        lt_ok = lt_unique and ko_queries.issubset(lt_set)
-        if id_ok:
+        id_exact = id_unique and ko_queries.issubset(id_set)
+        lt_exact = lt_unique and ko_queries.issubset(lt_set)
+        id_tol = id_unique and _is_tolerable_gff_orphan_subset(ko_queries, id_set)
+        lt_tol = lt_unique and _is_tolerable_gff_orphan_subset(ko_queries, lt_set)
+        if id_exact:
             use_locus_tag = False
-        elif lt_ok:
+        elif lt_exact:
             use_locus_tag = True
+        elif id_tol or lt_tol:
+            if id_tol and lt_tol:
+                use_locus_tag = len(ko_queries - lt_set) < len(ko_queries - id_set)
+            else:
+                use_locus_tag = bool(lt_tol)
+            chosen_set = lt_set if use_locus_tag else id_set
+            chosen_label = "locus_tag" if use_locus_tag else "ID"
+            orphan_kos = sorted(ko_queries - chosen_set)
+            print(
+                f"WARNING: MGnify genome '{genome_id}' has {len(orphan_kos)}/{len(ko_queries)} "
+                f"eggNOG KO query(ies) absent from GFF3 CDS {chosen_label} features "
+                f"(e.g. {orphan_kos[:5]}); omitting unextractable orphan KO rows.",
+                file=sys.stderr,
+            )
         else:
             missing_id = sorted(ko_queries - id_set)[:5]
             missing_lt = sorted(ko_queries - lt_set)[:5]
@@ -552,6 +593,12 @@ def main(argv: list[str] | None = None) -> None:
                 )
             global_gene_owner[gene_id] = gid
 
+        cds_id_set = set(cds_ids)
+        unmapped_ko_genes = sorted(set(ko_map.keys()) - cds_id_set)
+        if unmapped_ko_genes:
+            for orphan in unmapped_ko_genes:
+                ko_map.pop(orphan, None)
+
         if not ko_map:
             n_zero_ko += 1
         for gene_id, kos in ko_map.items():
@@ -605,6 +652,7 @@ def main(argv: list[str] | None = None) -> None:
                 "extraction_mode": extraction_mode,
                 "n_cds": len(cds_ids),
                 "n_ko_genes": len(ko_map),
+                "n_unmapped_ko_genes": len(unmapped_ko_genes),
             }
         )
 

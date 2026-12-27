@@ -485,7 +485,8 @@ class MgnifyWorkflowTests(unittest.TestCase):
             "    for gid, asm in retained: gf.write(f'{gid}\\t{asm}\\n')\n"
             "with gzip.open(out / 'cds.fasta.gz', 'wt') as cf: cf.write('>ok\\nATG\\n')\n"
             "if args.annotation_metadata:\n"
-            "    shutil.copyfile(args.annotation_metadata, out / 'annotation_metadata.json')\n",
+            "    shutil.copyfile(args.annotation_metadata, out / 'annotation_metadata.json')\n"
+            "(out / 'preprocess_flags.json').write_text(json.dumps({'strict_annotations': bool(args.strict_annotations)}))\n",
             encoding="utf-8",
         )
 
@@ -502,7 +503,7 @@ class MgnifyWorkflowTests(unittest.TestCase):
             "p.add_argument('--annotation_metadata', default=None)\n"
             "args, _ = p.parse_known_args()\n"
             "idx = Path(args.index_directory); idx.mkdir(parents=True, exist_ok=False)\n"
-            "cfg = {'contains_pathways': False, 'contains_genome_cluster_mapping': True}\n"
+            "cfg = {'contains_pathways': False, 'contains_genome_cluster_mapping': True, '_test_genomes_arg': args.genomes}\n"
             "if args.annotation_metadata:\n"
             "    cfg.update(json.loads(Path(args.annotation_metadata).read_text()))\n"
             "(idx / 'config.json').write_text(json.dumps(cfg, indent=2))\n",
@@ -847,6 +848,12 @@ class MgnifyWorkflowTests(unittest.TestCase):
         self.assertIn("MGYG000514283_00001\tK00001", ann)
         self.assertIn("MGYG000298013_00001\tK00002", ann)
 
+        # Verify TETHYS_PREPROCESS enforced --strict_annotations and TETHYS_INDEX used staged-genomes.tsv
+        prep_flags = json.loads((outdir / "build/tethys/preprocess/preprocess_flags.json").read_text(encoding="utf-8"))
+        self.assertTrue(prep_flags["strict_annotations"])
+        idx_cfg = json.loads((outdir / "build/tethys/index/config.json").read_text(encoding="utf-8"))
+        self.assertEqual(idx_cfg["_test_genomes_arg"], "staged-genomes.tsv")
+
         # Preflight guards: mutual exclusivity, invalid slug, invalid mode
         mg_dir = self.root / "dummy_mg_dir"
         mg_dir.mkdir()
@@ -1106,6 +1113,113 @@ class MgnifyFetchCliTests(unittest.TestCase):
             )
             self.assertNotEqual(p_dup.returncode, 0)
             self.assertIn("Duplicate MGnify species representative", p_dup.stderr)
+
+    def test_fetch_detects_truncated_download_and_repairs_unmarked_cache(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            ftp_root = tmp / "mock_ftp"
+            _build_mock_ebi_ftp(ftp_root)
+
+            # 1. Server that advertises full Content-Length but truncates body -> must be rejected
+            class _TruncHandler(http.server.BaseHTTPRequestHandler):
+                def do_GET(self):
+                    rel = self.path.lstrip("/")
+                    fpath = ftp_root / rel
+                    if not fpath.is_file():
+                        self.send_response(404)
+                        self.end_headers()
+                        return
+                    data = fpath.read_bytes()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/octet-stream")
+                    if rel.endswith(".gff"):
+                        self.send_header("Content-Length", str(len(data)))
+                        self.end_headers()
+                        self.wfile.write(data[:10])
+                    else:
+                        self.send_header("Content-Length", str(len(data)))
+                        self.end_headers()
+                        self.wfile.write(data)
+
+                def log_message(self, fmt, *args):
+                    pass
+
+            trunc_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _TruncHandler)
+            threading.Thread(target=trunc_srv.serve_forever, daemon=True).start()
+            self.addCleanup(trunc_srv.shutdown)
+            self.addCleanup(trunc_srv.server_close)
+            trunc_url = f"http://127.0.0.1:{trunc_srv.server_address[1]}"
+
+            p_trunc = self._run_fetch(
+                "--catalogues", "human-skin-v1-0",
+                "--cache_dir", str(tmp / "cache_trunc"),
+                "--base_url", trunc_url,
+                "--retries", "1",
+                "-o", str(tmp / "out_trunc"),
+            )
+            self.assertNotEqual(p_trunc.returncode, 0)
+            self.assertIn("Truncated download", p_trunc.stderr)
+
+            # 2. Legacy unmarked truncated cached file must be repaired via HEAD Content-Length check
+            good_srv, good_url, _ = _start_mock_http_server(ftp_root)
+            self.addCleanup(good_srv.shutdown)
+            self.addCleanup(good_srv.server_close)
+
+            repair_cache = tmp / "cache_repair"
+            stale_gff = (
+                repair_cache / "human-skin" / "v1.0" / "species_catalogue"
+                / "MGYG0005142" / "MGYG000514283" / "genome" / "MGYG000514283.gff"
+            )
+            stale_gff.parent.mkdir(parents=True, exist_ok=True)
+            stale_gff.write_text("##gff-version 3\n", encoding="utf-8")
+
+            p_rep = self._run_fetch(
+                "--catalogues", "human-skin-v1-0",
+                "--cache_dir", str(repair_cache),
+                "--base_url", good_url,
+                "-o", str(tmp / "out_repair"),
+            )
+            self.assertEqual(p_rep.returncode, 0, msg=p_rep.stderr)
+            self.assertIn("Removing truncated cached file MGYG000514283.gff", p_rep.stderr)
+            self.assertIn("MGYG000514283_00001", stale_gff.read_text(encoding="utf-8"))
+
+    def test_ingest_tolerates_tiny_ebi_gff_orphan_kos_and_rejects_large_mismatch(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            # 120 CDSs in GFF3 + 121 KO queries in eggNOG (1 orphan <1% -> warn and omit orphan cleanly)
+            d_ok = tmp / "ebi_orphan_ok"
+            d_ok.mkdir()
+            seq = "ATGAAACCC" * 130
+            (d_ok / "MGYG900.fna").write_text(f">c1\n{seq}\n", encoding="utf-8")
+            gff_lines = ["##gff-version 3"]
+            egg_lines = ["#query\tKEGG_ko"]
+            for i in range(1, 121):
+                s = (i - 1) * 9 + 1
+                e = s + 8
+                gff_lines.append(f"c1\tProdigal\tCDS\t{s}\t{e}\t.\t+\t0\tID=MGYG900_{i:05d};locus_tag=MGYG900_{i:05d}")
+                egg_lines.append(f"MGYG900_{i:05d}\tko:K00001")
+            egg_lines.append("MGYG900_99999\tko:K00002")
+            (d_ok / "MGYG900.gff").write_text("\n".join(gff_lines) + "\n", encoding="utf-8")
+            (d_ok / "MGYG900_eggNOG.tsv").write_text("\n".join(egg_lines) + "\n", encoding="utf-8")
+
+            out_ok = tmp / "out_ok"
+            p_ok = self._run_ingest("--mgnify_dir", str(d_ok), "-o", str(out_ok))
+            self.assertEqual(p_ok.returncode, 0, msg=p_ok.stderr)
+            self.assertIn("omitting unextractable orphan KO rows", p_ok.stderr)
+            inv = json.loads((out_ok / "mgnify_inventory.json").read_text(encoding="utf-8"))
+            self.assertEqual(inv["genomes"][0]["n_ko_genes"], 120)
+            self.assertEqual(inv["genomes"][0]["n_unmapped_ko_genes"], 1)
+            with gzip.open(out_ok / "mgnify_annotations.tsv.gz", "rt", encoding="utf-8") as fh:
+                ann_text = fh.read()
+            self.assertNotIn("MGYG900_99999", ann_text)
+
+            # 10 missing KO queries out of 130 (>1%) -> must still fail fast
+            for j in range(1, 11):
+                egg_lines.append(f"MGYG900_88{j:03d}\tko:K00003")
+            (d_ok / "MGYG900_eggNOG.tsv").write_text("\n".join(egg_lines) + "\n", encoding="utf-8")
+            p_fail = self._run_ingest("--mgnify_dir", str(d_ok), "-o", str(tmp / "out_fail"))
+            self.assertNotEqual(p_fail.returncode, 0)
+            self.assertIn("Could not map all eggNOG KO queries", p_fail.stderr)
 
 
 if __name__ == "__main__":

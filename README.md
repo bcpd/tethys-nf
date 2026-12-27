@@ -10,23 +10,36 @@ Adapted in part from [Leviathan](https://github.com/jolespin/leviathan/tree/ecb9
 
 ## Installation
 
-`tethys-nf` runs on Linux and macOS (native Linux `x86_64` is the primary supported platform) and requires `git`, `curl`, Java 17+ (Java 21 recommended), and Nextflow `>= 26.04.0` (tested on `26.04.4`).
+`tethys-nf` runs on Linux and macOS (native Linux `x86_64` is the primary supported platform).
+
+### Recommended: Single Micromamba / Conda environment
+The unified [environment.yml](environment.yml) includes Nextflow (`>= 26.04.0`), Java, and every core build and profiling tool (`Pyrodigal`, `Skani`, `KOfamScan`, `Salmon`, `Sylph`, `samtools`, and EMBL-EBI `kegg-pathways-completeness==1.4.4`):
 
 ```bash
-export NXF_VER=26.04.4
-curl -s https://get.nextflow.io | bash
-mkdir -p "$HOME/.local/bin" && mv nextflow "$HOME/.local/bin/"
-export PATH="$HOME/.local/bin:$PATH"
-
 git clone https://github.com/bcpd/tethys-nf.git
 cd tethys-nf
+
+# Linux x86_64 (and Intel macOS):
+micromamba create -y -n tethys-nf -f environment.yml
+# Apple Silicon macOS (uses Rosetta 2 osx-64 Bioconda builds):
+# micromamba create -y -n tethys-nf --platform osx-64 -f environment.yml
+
+micromamba activate tethys-nf
 ```
 
-Choose one execution backend:
+Once activated, run `nextflow run .` directly—no `-profile conda` flag or per-step `.conda/` environment rebuilds are needed.
 
-- **Micromamba / Conda (`-profile conda,linux` or `-profile conda,mac`):** Install Micromamba once; Nextflow builds the per-step environments automatically under `.conda/` from `envs/*.yml`.
+<details>
+<summary>Alternative backends: per-step Conda (for eggNOG / CheckM2) or Docker</summary>
+
+- **Per-step Micromamba / Conda (`-profile conda,linux` or `-profile conda,mac`):** Nextflow builds isolated per-step environments automatically under `.conda/` from `envs/*.yml` (needed if you use `--annotation_backend eggnog`, `--protein_clustering_mode linclust`, or `--skip_checkm2 false` without Docker). Install Nextflow `>= 26.04.0` (tested on `26.04.4`) and Micromamba:
   ```bash
+  export NXF_VER=26.04.4
+  curl -s https://get.nextflow.io | bash
+  mkdir -p "$HOME/.local/bin" && mv nextflow "$HOME/.local/bin/"
+  export PATH="$HOME/.local/bin:$PATH"
   curl -Ls https://micro.mamba.pm/install.sh | bash
+  # On Apple Silicon macOS, export MAMBA_PLATFORM=osx-64 before running -profile conda,mac
   ```
 - **Docker (`-profile docker,linux` or `-profile docker,mac`):** Build the local images (allocate ≥16 GB RAM to Docker, or 64 GB for `--eggnog_dbmem true`):
   ```bash
@@ -35,24 +48,18 @@ Choose one execution backend:
   # Optional: only needed for --annotation_backend eggnog or MMseqs2 linclust
   docker build -f docker/Dockerfile.eggnog -t tethys-nf-eggnog:latest .
   ```
-
-<details>
-<summary>Optional Linux host packages &amp; CheckM2 note</summary>
-
-Install base host tools on Ubuntu/Debian (`sudo apt-get install -y curl wget git unzip pigz openjdk-17-jre-headless`) or Fedora/RHEL/Rocky (`sudo dnf install -y curl wget git unzip pigz java-17-openjdk-headless`).
-
-`envs/checkm2.yml` pins `checkm2==1.0.1` (`scikit-learn==0.23.2`), which fails to build from source under modern Python 3.9/setuptools. Pass `--skip_checkm2 true` unless you already have a working CheckM2 environment or prebuilt `tethys-nf-checkm2:latest` image.
+- **CheckM2 note:** `envs/checkm2.yml` pins `checkm2==1.0.1` (`scikit-learn==0.23.2`), which fails to build from source under modern Python 3.9/setuptools. Pass `--skip_checkm2 true` unless you already have a working CheckM2 environment or prebuilt `tethys-nf-checkm2:latest` image.
 </details>
 
 ## Quickstart
 
-Most workflows fall into one of four patterns below. Replace `conda,linux` with `conda,mac` on macOS or `docker,linux` / `docker,mac` for Docker; `-resume` skips completed steps on reruns.
+Most workflows fall into one of four patterns below. With `micromamba activate tethys-nf`, run `nextflow run .` directly (or add `-profile conda,linux` / `-profile docker,linux` if using per-step Conda or Docker); `-resume` skips completed steps on reruns.
 
 ### 1. Run everything from your own genomes (`--mode all`)
 Build an index from a folder of isolate assemblies or MAGs (`.fna`/`.fa`/`.fasta`), profile every sample in your samplesheet, and merge the cohort into NetCDF datasets:
 
 ```bash
-nextflow run . -profile conda,linux -resume \
+nextflow run . -resume \
   --mode all \
   --genomes_dir /path/to/genomes \
   --samplesheet /path/to/samplesheet.csv \
@@ -66,7 +73,7 @@ nextflow run . -profile conda,linux -resume \
 Add lossless exact protein deduplication so identical proteins are annotated only once by `KOfamScan` while keeping full per-genome resolution:
 
 ```bash
-nextflow run . -profile conda,linux -resume \
+nextflow run . -resume \
   --mode all \
   --genomes_dir /path/to/genomes \
   --samplesheet /path/to/samplesheet.csv \
@@ -82,7 +89,7 @@ nextflow run . -profile conda,linux -resume \
 Skip gene calling, annotation, and indexing by reusing a previously built `build/tethys/index` directory:
 
 ```bash
-nextflow run . -profile conda,linux -resume \
+nextflow run . -resume \
   --mode profile \
   --index_dir ./results/build/tethys/index \
   --samplesheet /path/to/new_samplesheet.csv \
@@ -93,7 +100,7 @@ nextflow run . -profile conda,linux -resume \
 Skip `Pyrodigal` and `KOfamScan` (no KOfam database needed) by listing one or more EBI MGnify catalogues with `--mgnify_catalogues` (downloaded and cached automatically), or point to local files with `--mgnify_dir` / `--mgnify_manifest`:
 
 ```bash
-nextflow run . -profile conda,linux -resume \
+nextflow run . -resume \
   --mode all \
   --mgnify_catalogues human-skin-v1-0,human-skin-eukaryotes-v1-0 \
   --samplesheet /path/to/samplesheet.csv \

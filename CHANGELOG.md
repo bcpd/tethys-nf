@@ -5,12 +5,15 @@ All notable changes to `tethys-nf` are documented in this file.
 ## [Unreleased]
 
 ### Improvements & Fixes
+- **Single-environment Micromamba / Conda installation (`environment.yml`):**
+  - Added a unified top-level `environment.yml` bundling Nextflow (`>=26.04.0,<27`), `Pyrodigal`, `Skani`, `KOfamScan`, `Salmon`, `Sylph`, `samtools`, and EMBL-EBI `kegg-pathways-completeness==1.4.4` so users can create and activate one environment once (`micromamba create -y -n tethys-nf -f environment.yml`, or with `--platform osx-64` on Apple Silicon) and run `nextflow run .` directly without `-profile conda` rebuilding per-step `.conda/` caches.
+  - Verified `environment.yml` solve in Linux `x86_64` CI alongside `envs/build.yml` and `envs/tethys.yml`.
 - **Direct EBI MGnify catalogue downloads (`--mgnify_catalogues`, `--mgnify_cache_dir`):**
-  - Added `--mgnify_catalogues` to download and combine species representatives from any comma-separated list of EBI MGnify catalogues (accepting catalogue IDs like `human-skin-v1-0,human-skin-eukaryotes-v1-0`, FTP paths like `human-skin/v1.0,human-oral/v1.0.1`, or full EBI URLs), with atomic local caching under `--mgnify_cache_dir` (default: `${projectDir}/databases/mgnify`) and automatic species/catalogue provenance tracking (`bin/tethys-fetch-mgnify.py`, `modules/fetch_mgnify_catalogues.nf`).
+  - Added `--mgnify_catalogues` to download and combine species representatives from any comma-separated list of EBI MGnify catalogues (accepting catalogue IDs like `human-skin-v1-0,human-skin-eukaryotes-v1-0`, FTP paths like `human-skin/v1.0,human-oral/v1.0.1`, or full EBI URLs), with `Content-Length` and full gzip-EOF download verification, atomic `.verified` local caching under `--mgnify_cache_dir` (default: `${projectDir}/databases/mgnify`), staged genome handling in `TETHYS_INDEX` / strict annotation checks in `TETHYS_PREPROCESS`, and automatic species/catalogue provenance tracking (`bin/tethys-fetch-mgnify.py`, `modules/fetch_mgnify_catalogues.nf`).
 - **Combined prokaryotic + eukaryotic EBI MGnify ingestion (`bin/tethys-ingest-mgnify.py`):**
   - `--mgnify_dir` and `--mgnify_manifest` now automatically extract and splice eukaryotic multi-exon CDS features grouped by `Parent=` in EBI GFF3 files so extracted CDS IDs match `*_eggNOG.tsv.gz` transcript queries and `.faa.gz` headers without manual `.ffn.gz` preprocessing.
   - Ignored additional EBI MGnify companion files during directory discovery (`*_rRNAs.fasta*`, `*_pan-genome*`, `*_antismash.gff*`, `*_crisprcasfinder.gff*`, `*_dbcan.gff*`, `*_defense_finder.gff*`, `*_gecco.gff*`, `*_mobilome.gff*`, `*_sanntis.gff*`, `*_braker.gff*`, `*_metaeuk.gff*`).
-  - Allowed extra proteins present only in `.faa` (observed in real EBI skin catalogues) with a warning to stderr while still rejecting any `.faa` missing an extracted CDS ID.
+  - Allowed extra proteins present only in `.faa` and rare (<1% on genomes with ≥100 KO genes) EBI GFF3-filtered orphan eggNOG KO rows with explicit stderr warnings and `n_unmapped_ko_genes` tracking, while still rejecting missing-CDS `.faa` files, truncated GFF3s, or >1% KO mismatches.
 - **Documentation (`README.md`):**
   - Reorganized `README.md` with a concise quickstart covering the four most common workflows (`--mode all`, exact protein deduplication, `--mode profile`, and `--mgnify_dir`), clearer stage-by-stage walkthroughs, and a documented `--mgnify_manifest` column table.
 

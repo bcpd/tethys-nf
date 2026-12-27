@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import gzip
 import json
 import os
 import re
@@ -100,17 +101,88 @@ def parse_catalogue_list(raw_specs: list[str]) -> list[str]:
     return normalized
 
 
-def _is_valid_cached_file(path: Path, *, expect_gz: bool) -> bool:
-    if not path.is_file() or path.stat().st_size == 0:
+def _verified_marker_path(path: Path) -> Path:
+    return path.parent / f".{path.name}.verified"
+
+
+def _write_verified_marker(path: Path, *, size: int, content_length: int | None) -> None:
+    marker = _verified_marker_path(path)
+    tmp = path.parent / f".{path.name}.verified.part.{os.getpid()}.{threading.get_ident()}"
+    tmp.write_text(
+        json.dumps({"size": size, "content_length": content_length}, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+    os.replace(tmp, marker)
+
+
+def _verify_gzip_complete(path: Path) -> bool:
+    try:
+        with open(path, "rb") as raw_fh:
+            if raw_fh.read(2) != b"\x1f\x8b":
+                return False
+        with gzip.open(path, "rb") as gz_fh:
+            while gz_fh.read(256 * 1024):
+                pass
+        return True
+    except (gzip.BadGzipFile, EOFError, OSError):
         return False
-    if expect_gz:
-        with open(path, "rb") as fh:
-            return fh.read(2) == b"\x1f\x8b"
+
+
+def _head_content_length(url: str, *, timeout: int = 30) -> int | None:
+    try:
+        req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "tethys-nf/1.1"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            cl = resp.headers.get("Content-Length")
+            return int(cl) if cl and cl.strip().isdigit() else None
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+        return None
+
+
+def _is_valid_cached_file(
+    path: Path,
+    *,
+    expect_gz: bool,
+    url: str | None = None,
+    timeout: int = 30,
+) -> bool:
+    if not path.is_file():
+        return False
+    size = path.stat().st_size
+    if size == 0:
+        return False
+
+    marker = _verified_marker_path(path)
+    if marker.is_file():
+        try:
+            meta = json.loads(marker.read_text(encoding="utf-8"))
+            if meta.get("size") == size:
+                cl = meta.get("content_length")
+                if cl is None or cl == size:
+                    return True
+        except (OSError, ValueError, TypeError):
+            pass
+
+    # Unmarked legacy cache entry: verify completeness before trusting it
+    if expect_gz and not _verify_gzip_complete(path):
+        path.unlink(missing_ok=True)
+        marker.unlink(missing_ok=True)
+        return False
+    remote_len = _head_content_length(url, timeout=timeout) if url else None
+    if remote_len is not None and remote_len != size:
+        print(
+            f"[tethys-fetch-mgnify] Removing truncated cached file {path.name} "
+            f"(local={size} bytes, remote={remote_len} bytes)",
+            file=sys.stderr,
+        )
+        path.unlink(missing_ok=True)
+        marker.unlink(missing_ok=True)
+        return False
+    _write_verified_marker(path, size=size, content_length=remote_len)
     return True
 
 
-def _download_atomic(url: str, dst: Path, *, retries: int = 4, timeout: int = 60, expect_gz: bool = False) -> bool:
-    """Download URL to dst atomically. Returns True on success, False on HTTP 404."""
+def _download_atomic(url: str, dst: Path, *, retries: int = 5, timeout: int = 60, expect_gz: bool = False) -> bool:
+    """Download URL to dst atomically with Content-Length and gzip EOF verification. Returns False on HTTP 404."""
     dst.parent.mkdir(parents=True, exist_ok=True)
     tmp = dst.parent / f".{dst.name}.part.{os.getpid()}.{threading.get_ident()}"
 
@@ -121,15 +193,26 @@ def _download_atomic(url: str, dst: Path, *, retries: int = 4, timeout: int = 60
                 ctype = (resp.headers.get("Content-Type") or "").lower()
                 if "text/html" in ctype:
                     raise ValueError(f"Unexpected HTML response when fetching {url}")
+                cl_hdr = resp.headers.get("Content-Length")
+                expected_len = int(cl_hdr) if cl_hdr and cl_hdr.strip().isdigit() else None
+                bytes_written = 0
                 with open(tmp, "wb") as out:
-                    shutil.copyfileobj(resp, out, length=1024 * 1024)
-            if tmp.stat().st_size == 0:
+                    while True:
+                        chunk = resp.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        out.write(chunk)
+                        bytes_written += len(chunk)
+            if bytes_written == 0:
                 raise ValueError(f"Downloaded empty file from {url}")
-            if expect_gz:
-                with open(tmp, "rb") as fh:
-                    if fh.read(2) != b"\x1f\x8b":
-                        raise ValueError(f"Downloaded file from {url} is not valid gzip")
+            if expected_len is not None and bytes_written != expected_len:
+                raise ValueError(
+                    f"Truncated download from {url}: expected {expected_len} bytes, got {bytes_written}"
+                )
+            if expect_gz and not _verify_gzip_complete(tmp):
+                raise ValueError(f"Downloaded file from {url} is truncated or not valid gzip")
             os.replace(tmp, dst)
+            _write_verified_marker(dst, size=bytes_written, content_length=expected_len)
             return True
         except urllib.error.HTTPError as exc:
             if tmp.exists():
@@ -213,7 +296,8 @@ def _fetch_file_with_gz_fallback(
 
     for fname, is_gz in candidates:
         cached = genome_cache_dir / fname
-        if _is_valid_cached_file(cached, expect_gz=is_gz):
+        url = f"{genome_url_base}/{fname}"
+        if _is_valid_cached_file(cached, expect_gz=is_gz, url=url, timeout=timeout):
             return cached, is_gz
 
     for fname, is_gz in candidates:
@@ -263,8 +347,8 @@ def fetch_catalogues(
         cat_cache.mkdir(parents=True, exist_ok=True)
 
         meta_cache = cat_cache / "genomes-all_metadata.tsv"
-        if not _is_valid_cached_file(meta_cache, expect_gz=False):
-            meta_url = f"{cat_url}/genomes-all_metadata.tsv"
+        meta_url = f"{cat_url}/genomes-all_metadata.tsv"
+        if not _is_valid_cached_file(meta_cache, expect_gz=False, url=meta_url, timeout=timeout):
             ok = _download_atomic(meta_url, meta_cache, retries=retries, timeout=timeout, expect_gz=False)
             if not ok:
                 raise FileNotFoundError(
