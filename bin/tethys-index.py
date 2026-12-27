@@ -74,6 +74,7 @@ def main(args=None):
     parser_io.add_argument("--index_manifest_sha256", type=str, default=None, help="Optional expected 64-hex SHA-256 digest of existing index/md5hashes.json verified before --update_with_genomes")
     parser_io.add_argument("--allow_unverified_legacy_index", action="store_true", help="Explicitly allow updating a legacy manifest-free index without md5hashes.json verification (incompatible with --index_manifest_sha256)")
     parser_io.add_argument("--annotation_metadata", type=str, default=None, help = "Optional annotation_metadata.json whose provenance keys are recorded in config.json")
+    parser_io.add_argument("--cds_indexing_mode", type=str, choices=("all_cds", "annotated_only"), default=None, help="Optional explicit CDS indexing mode provenance ('all_cds' or 'annotated_only'); auto-loaded from sibling preprocess_metadata.json or --annotation_metadata when omitted")
 
     parser_utility = parser.add_argument_group('Utility arguments')
     parser_utility.add_argument("-p","--n_jobs", type=int, default=1,  help = "Number of threads to use.  Use -1 for all available. [Default: 1]")
@@ -223,14 +224,61 @@ def main(args=None):
                 config=config,
             )
 
+        valid_cds_modes = {"all_cds", "annotated_only"}
+        explicit_cds_mode = opts.cds_indexing_mode
+
+        sibling_preprocess_meta = os.path.join(
+            os.path.dirname(os.path.abspath(opts.feature_mapping)),
+            "preprocess_metadata.json",
+        )
+        if os.path.isfile(sibling_preprocess_meta):
+            logger.info(f"Reading preprocessing provenance from: {sibling_preprocess_meta}")
+            prep_meta = read_json(sibling_preprocess_meta)
+            if not isinstance(prep_meta, dict):
+                raise ValueError(f"{sibling_preprocess_meta} must contain a JSON object")
+            if "cds_indexing_mode" in prep_meta:
+                prep_mode = prep_meta["cds_indexing_mode"]
+                if not isinstance(prep_mode, str) or prep_mode not in valid_cds_modes:
+                    raise ValueError(
+                        f"Invalid cds_indexing_mode in {sibling_preprocess_meta}: {prep_mode!r}; "
+                        f"expected one of {sorted(valid_cds_modes)}"
+                    )
+                if explicit_cds_mode is not None and explicit_cds_mode != prep_mode:
+                    raise ValueError(
+                        f"Conflicting cds_indexing_mode between --cds_indexing_mode ({explicit_cds_mode!r}) "
+                        f"and {sibling_preprocess_meta} ({prep_mode!r})"
+                    )
+                explicit_cds_mode = prep_mode
+
         if opts.annotation_metadata:
             logger.info(f"Recording annotation provenance from: {opts.annotation_metadata}")
             annotation_meta = read_json(opts.annotation_metadata)
             if not isinstance(annotation_meta, dict):
                 raise ValueError("--annotation_metadata must contain a JSON object")
-            for key in ("annotation_backend", "annotation_provenance", "gtdb_prefilter", "cds_indexing_mode"):
+            for key in ("annotation_backend", "annotation_provenance", "gtdb_prefilter"):
                 if key in annotation_meta:
                     config[key] = annotation_meta[key]
+            if "cds_indexing_mode" in annotation_meta:
+                ann_mode = annotation_meta["cds_indexing_mode"]
+                if not isinstance(ann_mode, str) or ann_mode not in valid_cds_modes:
+                    raise ValueError(
+                        f"Invalid cds_indexing_mode in --annotation_metadata: {ann_mode!r}; "
+                        f"expected one of {sorted(valid_cds_modes)}"
+                    )
+                if explicit_cds_mode is not None and explicit_cds_mode != ann_mode:
+                    raise ValueError(
+                        f"Conflicting cds_indexing_mode between preprocessing/CLI ({explicit_cds_mode!r}) "
+                        f"and --annotation_metadata ({ann_mode!r})"
+                    )
+                explicit_cds_mode = ann_mode
+
+        if explicit_cds_mode is not None:
+            if explicit_cds_mode == "annotated_only" and config.get("number_of_unannotated_genes", 0) > 0:
+                raise ValueError(
+                    f"Contradictory cds_indexing_mode='annotated_only': feature mapping contains "
+                    f"{config['number_of_unannotated_genes']} unannotated CDS(s)"
+                )
+            config["cds_indexing_mode"] = explicit_cds_mode
 
         logger.info("Writing config and database files")
         write_json(config, os.path.join(opts.index_directory,  "config.json"))

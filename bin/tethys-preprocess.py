@@ -112,7 +112,7 @@ def main(args=None):
                         f"Duplicate CDS gene ID '{id_gene}' across genomes '{prev_genome}' and '{id_genome}'"
                     )
                 seen_all_genes[id_gene] = id_genome
-                has_features = id_gene in gene_to_features
+                has_features = bool(gene_to_features.get(id_gene))
                 if has_features or opts.index_all_cds:
                     feature_set = gene_to_features[id_gene] if has_features else set()
                     print(">%s [id_genome=%s][features=%s]\n%s" % (id_gene, id_genome, feature_set, seq), file=f)
@@ -192,12 +192,23 @@ def main(args=None):
     df_input = df_input.drop(list(genomes_without_features))
     df_input["assembly"].to_csv(genomes_filepath, sep="\t", header=None)
 
+    cds_indexing_mode = "all_cds" if opts.index_all_cds else "annotated_only"
+    preprocess_meta = {
+        "cds_indexing_mode": cds_indexing_mode,
+        "number_of_genes": len(cds_identifiers),
+        "number_of_annotated_genes": annotated_cds_count,
+        "number_of_unannotated_genes": unannotated_cds_count,
+    }
+    preprocess_meta_dst = os.path.join(opts.output_directory, "preprocess_metadata.json")
+    logger.info(f"Writing preprocessing provenance metadata: {preprocess_meta_dst}")
+    write_json(preprocess_meta, preprocess_meta_dst)
+
     if opts.annotation_metadata:
         with open(opts.annotation_metadata, "r", encoding="utf-8") as mf:
             parsed_meta = json.load(mf)
         if not isinstance(parsed_meta, dict):
             raise ValueError("--annotation_metadata must contain a JSON object")
-        parsed_meta["cds_indexing_mode"] = "all_cds" if opts.index_all_cds else "annotated_only"
+        parsed_meta["cds_indexing_mode"] = cds_indexing_mode
         meta_dst = os.path.join(opts.output_directory, "annotation_metadata.json")
         logger.info(f"Writing annotation provenance metadata: {meta_dst}")
         write_json(parsed_meta, meta_dst)

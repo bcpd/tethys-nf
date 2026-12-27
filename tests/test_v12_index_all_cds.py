@@ -206,6 +206,228 @@ class IndexAllCdsUnitTests(unittest.TestCase):
             self.assertEqual(parse_feature_collection(fm_rows[1][1], allow_empty=True), set())
             meta_out = json.loads((out_all / "annotation_metadata.json").read_text(encoding="utf-8"))
             self.assertEqual(meta_out["cds_indexing_mode"], "all_cds")
+            prep_meta_out = json.loads((out_all / "preprocess_metadata.json").read_text(encoding="utf-8"))
+            self.assertEqual(prep_meta_out["cds_indexing_mode"], "all_cds")
+
+    def test_read_annotations_normalizes_empty_custom_collections(self):
+        from tethys.utils import read_annotations
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            ann = tmp / "custom_ann.tsv"
+            ann.write_text(
+                "id_gene\tid_feature\n"
+                "g1\tK00036\n"
+                "g2\tset()\n"
+                "g3\t[]\n"
+                "g4\t()\n"
+                "g5\t{'K00037'}\n",
+                encoding="utf-8",
+            )
+            parsed = read_annotations(ann, format="custom")
+            self.assertEqual(parsed, {"g1": {"K00036"}, "g5": {"K00037"}})
+
+            bad_ann = tmp / "bad_ann.tsv"
+            bad_ann.write_text("id_gene\tid_feature\ng1\t{'K00036': 1}\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                read_annotations(bad_ann, format="custom")
+
+    def test_strict_merge_validates_cds_indexing_mode_against_index_config(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            idx = tmp / "index"
+            idx.mkdir()
+            (idx / "config.json").write_text(
+                json.dumps({"cds_indexing_mode": "all_cds", "contains_pathways": False, "contains_genome_cluster_mapping": False}),
+                encoding="utf-8",
+            )
+            (idx / "md5hashes.json").write_text('{"config.json": "abc"}\n', encoding="utf-8")
+
+            def _make_profiles(sub: str, func_mode: str | None) -> tuple[Path, Path]:
+                tax_root = tmp / sub / "tax"
+                func_root = tmp / sub / "func"
+                tout = tax_root / "S1" / "output"
+                fout = func_root / "S1" / "output"
+                tout.mkdir(parents=True)
+                fout.mkdir(parents=True)
+                pd.DataFrame({"taxonomic_abundance": [100.0]}, index=pd.Index(["g1"], name="id_genome")).to_parquet(
+                    tout / "taxonomic_abundance.genomes.parquet"
+                )
+                pd.DataFrame({"sequence_abundance": [100.0]}, index=pd.Index(["g1"], name="id_genome")).to_parquet(
+                    tout / "sequence_abundance.genomes.parquet"
+                )
+                pd.DataFrame(
+                    {"number_of_reads": [10.0]},
+                    index=pd.MultiIndex.from_tuples([("g1", "K00001")], names=["id_genome", "id_feature"]),
+                ).to_parquet(fout / "feature_abundances.genomes.number_of_reads.parquet")
+                pd.DataFrame(
+                    {"tpm": [1e6]},
+                    index=pd.MultiIndex.from_tuples([("g1", "K00001")], names=["id_genome", "id_feature"]),
+                ).to_parquet(fout / "feature_abundances.genomes.tpm.parquet")
+                pd.DataFrame({"K00001": [1]}, index=pd.Index(["g1"], name="id_genome")).to_parquet(
+                    fout / "feature_prevalence.genomes.parquet"
+                )
+                pd.DataFrame({"K00001": [1]}, index=pd.Index(["g1"], name="id_genome")).to_parquet(
+                    fout / "feature_prevalence-binary.genomes.parquet"
+                )
+                write_sample_provenance(tout, idx, branch="tax")
+                write_sample_provenance(fout, idx, branch="func", cds_indexing_mode=func_mode)
+                return tax_root, func_root
+
+            def _run_merge(tax_root: Path, func_root: Path, out: Path, idx_path: Path) -> subprocess.CompletedProcess[str]:
+                return subprocess.run(
+                    [
+                        sys.executable, str(REPO / "bin" / "tethys-merge.py"),
+                        "-t", str(tax_root), "-p", str(func_root),
+                        "-d", str(idx_path), "-o", str(out),
+                        "--require_provenance",
+                    ],
+                    env={**os.environ, "PYTHONPATH": str(REPO)},
+                    capture_output=True, text=True, timeout=60,
+                )
+
+            # 1) Missing functional cds_indexing_mode against mode-aware index -> REJECT
+            t1, f1 = _make_profiles("missing_mode", None)
+            r1 = _run_merge(t1, f1, tmp / "out1", idx)
+            self.assertNotEqual(r1.returncode, 0)
+            self.assertIn("requires 'cds_indexing_mode'", r1.stderr + r1.stdout)
+
+            # 2) Unknown cds_indexing_mode -> REJECT
+            t2, f2 = _make_profiles("unknown_mode", "unknown")
+            r2 = _run_merge(t2, f2, tmp / "out2", idx)
+            self.assertNotEqual(r2.returncode, 0)
+            self.assertIn("Invalid 'cds_indexing_mode'", r2.stderr + r2.stdout)
+
+            # 3) Uniformly wrong mode (annotated_only vs all_cds index) -> REJECT
+            t3, f3 = _make_profiles("wrong_mode", "annotated_only")
+            r3 = _run_merge(t3, f3, tmp / "out3", idx)
+            self.assertNotEqual(r3.returncode, 0)
+            self.assertIn("does not match --index_directory config.json", r3.stderr + r3.stdout)
+
+            # 4) Matching all_cds on func (and omitted on tax) -> ACCEPT
+            t4, f4 = _make_profiles("ok_mode", "all_cds")
+            r4 = _run_merge(t4, f4, tmp / "out4", idx)
+            self.assertEqual(r4.returncode, 0, msg=r4.stderr + r4.stdout)
+
+            # 5) Genuine pre-1.2 index without cds_indexing_mode in config.json -> omitted func mode still ACCEPTED
+            idx_legacy = tmp / "index_pre12"
+            idx_legacy.mkdir()
+            (idx_legacy / "config.json").write_text(
+                json.dumps({"contains_pathways": False, "contains_genome_cluster_mapping": False}),
+                encoding="utf-8",
+            )
+            (idx_legacy / "md5hashes.json").write_text('{"config.json": "abc"}\n', encoding="utf-8")
+            t5, f5 = _make_profiles("legacy_ok", None)
+            # Re-stamp provenance against idx_legacy
+            write_sample_provenance(t5 / "S1" / "output", idx_legacy, branch="tax")
+            write_sample_provenance(f5 / "S1" / "output", idx_legacy, branch="func", cds_indexing_mode=None)
+            r5 = _run_merge(t5, f5, tmp / "out5", idx_legacy)
+            self.assertEqual(r5.returncode, 0, msg=r5.stderr + r5.stdout)
+
+    @unittest.skipUnless(_has_pyfastx(), "pyfastx not installed in current test Python")
+    def test_preprocess_and_index_persist_all_cds_without_annotation_metadata_and_reject_contradiction(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            asm = tmp / "g1.fna"
+            asm.write_text(">c1\nATGAAACCCGGG\n", encoding="utf-8")
+            ffn = tmp / "g1.ffn"
+            ffn.write_text(">g1_1\nATGAAA\n>g1_2\nATGCCC\n", encoding="utf-8")
+            manifest = tmp / "manifest.tsv"
+            manifest.write_text(f"g1\t{asm}\t{ffn}\tC1\n", encoding="utf-8")
+
+            # 1) 100% annotated genes + --index_all_cds + NO --annotation_metadata -> config.json still records all_cds
+            ann_all = tmp / "ann_all.tsv"
+            ann_all.write_text("id_gene\tid_feature\ng1_1\tK00036\ng1_2\tK00036\n", encoding="utf-8")
+            prep1 = tmp / "prep1"
+            subprocess.run(
+                [
+                    sys.executable, str(REPO / "bin" / "tethys-preprocess.py"),
+                    "-i", str(manifest), "-a", str(ann_all), "-o", str(prep1),
+                    "--annotation_format", "custom", "--index_all_cds",
+                ],
+                check=True, env={**os.environ, "PYTHONPATH": str(REPO)}, capture_output=True, text=True,
+            )
+            self.assertEqual(
+                json.loads((prep1 / "preprocess_metadata.json").read_text(encoding="utf-8"))["cds_indexing_mode"],
+                "all_cds",
+            )
+
+            fake_salmon = tmp / "fake_salmon"
+            fake_salmon.write_text(
+                "#!/bin/sh\n"
+                "idx=''\n"
+                "while [ $# -gt 0 ]; do\n"
+                "  if [ \"$1\" = '--index' ]; then idx=\"$2\"; shift 2; continue; fi\n"
+                "  shift\n"
+                "done\n"
+                "mkdir -p \"$idx\"\n"
+                "for f in seq.bin info.json pre_indexing.log ref_indexing.log ctable.bin refAccumLengths.bin "
+                "mphf.bin versionInfo.json duplicate_clusters.tsv ctg_offsets.bin reflengths.bin pos.bin "
+                "refseq.bin complete_ref_lens.bin rank.bin; do printf 'x' > \"$idx/$f\"; done\n",
+                encoding="utf-8",
+            )
+            fake_salmon.chmod(0o755)
+            fake_sylph = tmp / "fake_sylph"
+            fake_sylph.write_text(
+                "#!/bin/sh\n"
+                "out=''\n"
+                "while [ $# -gt 0 ]; do\n"
+                "  if [ \"$1\" = '-o' ]; then out=\"$2\"; shift 2; continue; fi\n"
+                "  shift\n"
+                "done\n"
+                "printf 'syldb' > \"${out}.syldb\"\n",
+                encoding="utf-8",
+            )
+            fake_sylph.chmod(0o755)
+
+            idx1 = tmp / "idx1"
+            subprocess.run(
+                [
+                    sys.executable, str(REPO / "bin" / "tethys-index.py"),
+                    "-f", str(prep1 / "cds.fasta.gz"),
+                    "-m", str(prep1 / "feature_mapping.tsv.gz"),
+                    "-g", str(prep1 / "genomes.tsv.gz"),
+                    "-d", str(idx1),
+                    "--pathway_database", "packaged",
+                    "--salmon_executable", str(fake_salmon),
+                    "--sylph_executable", str(fake_sylph),
+                ],
+                check=True, env={**os.environ, "PYTHONPATH": str(REPO)}, capture_output=True, text=True,
+            )
+            cfg1 = json.loads((idx1 / "config.json").read_text(encoding="utf-8"))
+            self.assertEqual(cfg1["number_of_unannotated_genes"], 0)
+            self.assertEqual(cfg1["cds_indexing_mode"], "all_cds")
+
+            # 2) Contradictory annotated_only mode on unannotated genes MUST fail in tethys-index.py
+            ann_partial = tmp / "ann_partial.tsv"
+            ann_partial.write_text("id_gene\tid_feature\ng1_1\tK00036\ng1_2\tset()\n", encoding="utf-8")
+            prep2 = tmp / "prep2"
+            subprocess.run(
+                [
+                    sys.executable, str(REPO / "bin" / "tethys-preprocess.py"),
+                    "-i", str(manifest), "-a", str(ann_partial), "-o", str(prep2),
+                    "--annotation_format", "custom", "--index_all_cds",
+                ],
+                check=True, env={**os.environ, "PYTHONPATH": str(REPO)}, capture_output=True, text=True,
+            )
+            # Remove sibling preprocess_metadata.json to test direct --cds_indexing_mode annotated_only rejection
+            (prep2 / "preprocess_metadata.json").unlink()
+            bad_idx = subprocess.run(
+                [
+                    sys.executable, str(REPO / "bin" / "tethys-index.py"),
+                    "-f", str(prep2 / "cds.fasta.gz"),
+                    "-m", str(prep2 / "feature_mapping.tsv.gz"),
+                    "-g", str(prep2 / "genomes.tsv.gz"),
+                    "-d", str(tmp / "idx_contradict"),
+                    "--pathway_database", "packaged",
+                    "--cds_indexing_mode", "annotated_only",
+                    "--salmon_executable", str(fake_salmon),
+                    "--sylph_executable", str(fake_sylph),
+                ],
+                env={**os.environ, "PYTHONPATH": str(REPO)}, capture_output=True, text=True,
+            )
+            self.assertNotEqual(bad_idx.returncode, 0)
+            self.assertIn("Contradictory cds_indexing_mode", bad_idx.stderr + bad_idx.stdout)
 
 
 class IndexAllCdsWorkflowTests(unittest.TestCase):

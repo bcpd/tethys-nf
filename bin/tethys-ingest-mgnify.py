@@ -25,13 +25,15 @@ _IUPAC_COMPLEMENT = str.maketrans(
     "TGCAYRSWMKVHDBNtgcayrswmkvhdbn",
 )
 
-# Exact bundle filename matchers (explicitly exclude EBI companion files such as
-# *_rRNAs.fasta*, *_pan-genome*, *_antismash.gff*, *_braker.gff*, *_metaeuk.gff*, etc.)
+# Exact bundle filename matchers. Companion artifacts (such as *_rRNAs.fasta*,
+# *_tRNAs.fasta*, *_pan-genome*, *_antismash*, *_braker*, *_metaeuk*, etc.) are
+# filtered ONLY after complete genome bundles are identified, so genuine genome
+# bundles whose IDs end in e.g. "_genes", "_cds", or "_metaeuk" are never dropped.
 _ASM_RE = re.compile(r"^(.+?)\.(fna|fa|fasta)(\.gz)?$", re.IGNORECASE)
-_EXCLUDED_STEM_RE = re.compile(
-    r"(?:_rRNAs?|_pan-genome|_pangenome|_prokka|_cds|_genes"
-    r"|_antismash|_crisprcasfinder|_dbcan|_defense_finder|_gecco"
-    r"|_mobilome|_sanntis|_braker|_metaeuk)$",
+_COMPANION_SUFFIX_RE = re.compile(
+    r"^(?:rRNAs?|tRNAs?|pan-genome|pangenome|prokka|cds|genes"
+    r"|antismash|crisprcasfinder|dbcan|defense_finder|gecco"
+    r"|mobilome|sanntis|braker|metaeuk|interproscan)(?:[._-].*)?$",
     re.IGNORECASE,
 )
 _FFN_RE = re.compile(r"^(.+?)\.ffn(\.gz)?$", re.IGNORECASE)
@@ -96,7 +98,7 @@ def _parse_gff3_attrs(attr_str: str) -> dict[str, str]:
 
 
 def _is_tolerable_gff_orphan_subset(ko_queries: set[str], target_set: set[str]) -> bool:
-    """Allow a tiny (<1%, min 100 KO genes) set of eggNOG KO queries absent from GFF3 CDS features.
+    """Allow a strictly <1% (min 100 KO genes) set of eggNOG KO queries absent from GFF3 CDS features.
 
     Real EBI MGnify prokaryotic GFF3s occasionally omit 1-3 Prodigal CDSs (e.g. overlapping
     rRNAs/ncRNAs filtered during GFF post-processing) that remain in *_eggNOG.tsv.
@@ -109,7 +111,7 @@ def _is_tolerable_gff_orphan_subset(ko_queries: set[str], target_set: set[str]) 
         return True
     if len(ko_queries) < 100:
         return False
-    return missing <= max(5, int(0.01 * len(ko_queries)))
+    return (100 * missing) < len(ko_queries)
 
 
 def _extract_cds_from_gff3(
@@ -123,8 +125,11 @@ def _extract_cds_from_gff3(
     Supports both prokaryotic GFF3s (CDS grouped by shared ID or locus_tag) and eukaryotic
     multi-exon GFF3s (such as EBI MGnify BRAKER/AUGUSTUS/MetaEuk annotations, where CDS exons
     have distinct per-exon IDs and share a transcript Parent= matching eggNOG/FAA IDs).
+    Validates internal GFF3 phase continuity across spliced exons and trims any nonzero
+    initial 5' phase offset so extracted CDS sequences start in-frame.
     """
     raw_rows: list[tuple[int, str, int, int, str, str, dict[str, str]]] = []
+    transcript_ids: set[str] = set()
     with open_text_maybe_gz(gff_path) as fh:
         for line_no, raw in enumerate(fh, start=1):
             line = raw.rstrip("\r\n")
@@ -135,7 +140,13 @@ def _extract_cds_from_gff3(
             cols = line.split("\t")
             if len(cols) < 9:
                 raise ValueError(f"Malformed GFF3 row at line {line_no} in {gff_path}: expected 9 columns")
-            if cols[2] != "CDS":
+            ftype = cols[2]
+            if ftype.lower() in {"mrna", "transcript"}:
+                t_attrs = _parse_gff3_attrs(cols[8])
+                if t_attrs.get("ID"):
+                    transcript_ids.add(t_attrs["ID"])
+                continue
+            if ftype != "CDS":
                 continue
             seqid = cols[0]
             if seqid not in contigs:
@@ -169,32 +180,56 @@ def _extract_cds_from_gff3(
             )
         return []
 
-    # Detect eukaryotic multi-exon GFF3s where CDS exons carry distinct per-exon IDs under a shared Parent transcript.
+    # Select grouping namespace without collapsing distinct prokaryotic CDSs sharing a non-transcript Parent.
     all_have_parent = all(bool(r[6].get("Parent")) for r in raw_rows)
-    parent_to_ids: dict[str, set[str]] = defaultdict(set)
     parent_set: set[str] = set()
     raw_id_set: set[str] = set()
     raw_lt_set: set[str] = set()
+    has_multi_parent_row = False
     for _, _, _, _, _, _, attrs in raw_rows:
         if attrs.get("ID"):
             raw_id_set.add(attrs["ID"])
         if attrs.get("locus_tag"):
             raw_lt_set.add(attrs["locus_tag"])
         if attrs.get("Parent"):
-            for p_id in (tok.strip() for tok in attrs["Parent"].split(",") if tok.strip()):
+            parents = [tok.strip() for tok in attrs["Parent"].split(",") if tok.strip()]
+            if len(parents) > 1:
+                has_multi_parent_row = True
+            for p_id in parents:
                 parent_set.add(p_id)
-                if attrs.get("ID"):
-                    parent_to_ids[p_id].add(attrs["ID"])
 
-    has_multi_exon_parent = all_have_parent and any(len(ids) > 1 for ids in parent_to_ids.values())
-    ko_matches_parent_only = (
-        bool(ko_queries)
-        and all_have_parent
-        and not ko_queries.issubset(raw_id_set)
-        and not ko_queries.issubset(raw_lt_set)
-        and ko_queries.issubset(parent_set)
-    )
-    group_by_parent = has_multi_exon_parent or ko_matches_parent_only
+    if ko_queries:
+        id_exact = bool(raw_id_set) and ko_queries.issubset(raw_id_set)
+        lt_exact = bool(raw_lt_set) and ko_queries.issubset(raw_lt_set)
+        parent_exact = all_have_parent and bool(parent_set) and ko_queries.issubset(parent_set)
+        if id_exact or lt_exact:
+            group_by_parent = False
+        elif parent_exact:
+            group_by_parent = True
+        else:
+            id_tol = bool(raw_id_set) and _is_tolerable_gff_orphan_subset(ko_queries, raw_id_set)
+            lt_tol = bool(raw_lt_set) and _is_tolerable_gff_orphan_subset(ko_queries, raw_lt_set)
+            parent_tol = all_have_parent and bool(parent_set) and _is_tolerable_gff_orphan_subset(ko_queries, parent_set)
+            if parent_tol and not (id_tol or lt_tol):
+                group_by_parent = True
+            elif parent_tol:
+                p_miss = len(ko_queries - parent_set)
+                best_non_p = min(
+                    len(ko_queries - raw_id_set) if id_tol else len(ko_queries),
+                    len(ko_queries - raw_lt_set) if lt_tol else len(ko_queries),
+                )
+                group_by_parent = (p_miss < best_non_p) or (
+                    p_miss == best_non_p and parent_set.issubset(transcript_ids)
+                )
+            else:
+                group_by_parent = False
+    else:
+        group_by_parent = all_have_parent and bool(parent_set) and parent_set.issubset(transcript_ids)
+        if not group_by_parent and has_multi_parent_row:
+            raise ValueError(
+                f"Ambiguous multi-parent CDS features without mRNA/transcript records or KO annotations "
+                f"in {gff_path}; supply --ffn directly"
+            )
 
     # Group CDS parts by explicit namespace so ID=x and locus_tag=x on distinct features never merge
     grouped: dict[tuple[str, str], list[tuple[str, int, int, str, str, dict[str, str]]]] = defaultdict(list)
@@ -246,12 +281,34 @@ def _extract_cds_from_gff3(
                 )
         # Transcript order: ascending for '+', descending for '-'
         parts_sorted = list(reversed(asc_parts)) if strand == "-" else asc_parts
+        # Validate internal GFF3 phase continuity across consecutive exons
+        for prev_p, next_p in zip(parts_sorted, parts_sorted[1:]):
+            prev_len = prev_p[2] - prev_p[1] + 1
+            prev_phase = int(prev_p[4])
+            next_phase = int(next_p[4])
+            expected_next_phase = (3 - ((prev_len - prev_phase) % 3)) % 3
+            if next_phase != expected_next_phase:
+                raise ValueError(
+                    f"Inconsistent GFF3 internal CDS phase for '{key[1]}' in {gff_path}: "
+                    f"exon {prev_p[1]}..{prev_p[2]} (len={prev_len}, phase={prev_phase}) "
+                    f"expects next phase {expected_next_phase}, got {next_phase} "
+                    f"at {next_p[1]}..{next_p[2]}; supply --ffn directly"
+                )
         pieces = []
         for _, s, e, _, _, _ in parts_sorted:
             sub = contig_seq[s - 1 : e]
             pieces.append(_revcomp(sub) if strand == "-" else sub)
+        seq = "".join(pieces)
+        # Apply the 5'-most exon's GFF3 phase offset (0, 1, or 2) so partial-5' CDSs start in-frame
+        initial_phase = int(parts_sorted[0][4])
+        if initial_phase:
+            seq = seq[initial_phase:]
+        if not seq:
+            raise ValueError(
+                f"GFF3 CDS '{key[1]}' in {gff_path} is empty after applying initial phase offset {initial_phase}"
+            )
         if group_by_parent:
-            assembled.append((None, None, key[1], "".join(pieces)))
+            assembled.append((None, None, key[1], seq))
         else:
             part_ids = {p[5].get("ID") for p in parts if p[5].get("ID")}
             part_lts = {p[5].get("locus_tag") for p in parts if p[5].get("locus_tag")}
@@ -261,7 +318,7 @@ def _extract_cds_from_gff3(
                     f"Conflicting ID/locus_tag/Parent attributes across split CDS parts for '{key[1]}' in {gff_path}; "
                     "supply --ffn directly"
                 )
-            assembled.append((next(iter(part_ids), None), next(iter(part_lts), None), None, "".join(pieces)))
+            assembled.append((next(iter(part_ids), None), next(iter(part_lts), None), None, seq))
 
     if group_by_parent:
         parent_names = [a[2] for a in assembled]
@@ -364,44 +421,61 @@ def _extract_cds_from_gff3(
     return records
 
 
+def _is_companion_of_complete(stem: str, complete_ids: set[str]) -> bool:
+    for base in complete_ids:
+        prefix = f"{base}_"
+        if stem.startswith(prefix) and _COMPANION_SUFFIX_RE.match(stem[len(prefix) :]):
+            return True
+    return False
+
+
 def _discover_mgnify_dir(mgnify_dir: Path) -> list[MgnifyBundle]:
-    by_id: dict[str, dict[str, Path]] = defaultdict(dict)
+    raw_by_id: dict[str, dict[str, list[Path]]] = defaultdict(lambda: defaultdict(list))
     for path in sorted(mgnify_dir.rglob("*")):
         if not path.is_file():
             continue
         name = path.name
         matched_kind: tuple[str, str] | None = None
         if m := _EGGNOG_RE.match(name):
-            stem = m.group(1)
-            if not _EXCLUDED_STEM_RE.search(stem):
-                matched_kind = (stem, "eggnog_tsv")
+            matched_kind = (m.group(1), "eggnog_tsv")
         elif m := _FFN_RE.match(name):
-            stem = m.group(1)
-            if not _EXCLUDED_STEM_RE.search(stem):
-                matched_kind = (stem, "ffn")
+            matched_kind = (m.group(1), "ffn")
         elif m := _GFF_RE.match(name):
-            stem = m.group(1)
-            if not _EXCLUDED_STEM_RE.search(stem):
-                matched_kind = (stem, "gff")
+            matched_kind = (m.group(1), "gff")
         elif m := _FAA_RE.match(name):
-            stem = m.group(1)
-            if not _EXCLUDED_STEM_RE.search(stem):
-                matched_kind = (stem, "faa")
+            matched_kind = (m.group(1), "faa")
         elif m := _ASM_RE.match(name):
-            stem = m.group(1)
-            if not _EXCLUDED_STEM_RE.search(stem):
-                matched_kind = (stem, "assembly")
+            matched_kind = (m.group(1), "assembly")
 
         if matched_kind is None:
             continue
-        gid, kind = matched_kind
-        gid = _validate_genome_id(gid)
-        if kind in by_id[gid]:
-            raise ValueError(
-                f"Ambiguous duplicate '{kind}' files for MGnify genome '{gid}': "
-                f"{by_id[gid][kind]} and {path}"
-            )
-        by_id[gid][kind] = path
+        stem, kind = matched_kind
+        raw_by_id[stem][kind].append(path)
+
+    if not raw_by_id:
+        raise ValueError(f"No MGnify genome bundles found under {mgnify_dir}")
+
+    # Identify complete bundles first so legitimate genome IDs ending in e.g. "_genes",
+    # "_cds", or "_metaeuk" are never discarded by companion filtering.
+    complete_ids = {
+        gid
+        for gid, files in raw_by_id.items()
+        if "assembly" in files and "eggnog_tsv" in files and ("ffn" in files or "gff" in files)
+    }
+
+    by_id: dict[str, dict[str, Path]] = {}
+    for gid in sorted(raw_by_id.keys()):
+        if gid not in complete_ids and _is_companion_of_complete(gid, complete_ids):
+            continue
+        safe_gid = _validate_genome_id(gid)
+        by_id[safe_gid] = {}
+        for kind, paths in raw_by_id[gid].items():
+            if len(paths) > 1:
+                raise ValueError(
+                    f"Ambiguous duplicate '{kind}' files for MGnify genome '{safe_gid}': "
+                    f"{paths[0]} and {paths[1]}"
+                )
+            by_id[safe_gid][kind] = paths[0]
 
     if not by_id:
         raise ValueError(f"No MGnify genome bundles found under {mgnify_dir}")

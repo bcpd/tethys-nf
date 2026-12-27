@@ -91,7 +91,12 @@ class WorkflowTests(unittest.TestCase):
         result = subprocess.run(
             ["nextflow", "run", script, "-ansi-log", "false", *args],
             cwd=self.root,
-            env={**os.environ, "NXF_OFFLINE": "true", "NXF_DISABLE_CHECK_LATEST": "true"},
+            env={
+                **os.environ,
+                "PATH": f"{self.root / 'bin'}:{os.environ.get('PATH', '')}",
+                "NXF_OFFLINE": "true",
+                "NXF_DISABLE_CHECK_LATEST": "true",
+            },
             text=True,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,

@@ -7,15 +7,16 @@ All notable changes to `tethys-nf` are documented in this file.
 ### Breaking / Semantic Changes
 - **Index all predicted CDSs by default (`--index_all_cds true`):**
   - `TETHYS_PREPROCESS` and `TETHYS_INDEX` now index **all** predicted CDSs (both KO-annotated and unannotated CDSs) in `Salmon` by default across custom (`--genomes_dir`), GTDB (`--gtdb_syldb`), and MGnify (`--mgnify_*`) catalogs.
-  - Unannotated CDSs act as mapping targets/decoys (preventing reads from unannotated genes from mis-mapping onto KO-annotated genes), normalize `TPM` across the full coding metagenome instead of KO-annotated CDSs only, remain available in per-sample `gene_abundances.genomes.*.parquet`, and are skipped cleanly during KO and KEGG pathway aggregation.
-  - Genomes with ≥1 predicted CDS (even with 0 KO hits) are retained in `Sylph` and `gene_abundances`; only 0-CDS assemblies are excluded.
-  - Pass `--index_all_cds false` to restore `v1.1` KO-annotated-only indexing and TPM normalization. `index/config.json` and functional `run_provenance.json` now record `cds_indexing_mode` (`all_cds` vs `annotated_only`), and `tethys-merge.py` rejects merging profiles from mixed CDS indexing modes.
+  - Unannotated CDSs act as competing quantifiable CDS targets (not Salmon's `--decoys` background mode), normalize `TPM` across the full coding metagenome instead of KO-annotated CDSs alone, remain available in per-sample `gene_abundances.genomes.*.parquet`, and are skipped cleanly during KO and KEGG pathway aggregation.
+  - Genomes with ≥1 predicted CDS (even with 0 KO hits) are retained in `Sylph` and `gene_abundances`; only 0-CDS assemblies are excluded (pathway-enabled builds still require ≥1 overlapping KO across the catalogue).
+  - Pass `--index_all_cds false` to restore `v1.1` KO-annotated-only indexing and TPM normalization. `preprocess_metadata.json`, `index/config.json`, and functional `run_provenance.json` record `cds_indexing_mode` (`all_cds` vs `annotated_only`) independently of annotation metadata; `tethys-index.py` validates mode consistency and `tethys-merge.py` rejects invalid, missing (under `--require_provenance` against a mode-aware index), or mismatched modes.
 
 ### Improvements & Fixes
 - **Single Conda/Micromamba environment (`environment.yml`):** One environment bundles Nextflow and all core build/profiling tools (`micromamba create -y -n tethys-nf -f environment.yml`; add `--platform osx-64` on Apple Silicon) so you can run `nextflow run .` directly without `-profile conda`.
-- **Direct EBI MGnify downloads (`--mgnify_catalogues`, `--mgnify_cache_dir`):** Pass any comma-separated list of EBI MGnify catalogue IDs, `<biome>/<version>` paths, or URLs to download, verify (`Content-Length` + gzip EOF), cache, and combine species representatives automatically.
-- **Combined prokaryotic + eukaryotic MGnify ingestion (`bin/tethys-ingest-mgnify.py`):** Automatically splices multi-exon eukaryotic GFF3 CDSs grouped by `Parent=`, ignores EBI companion files, and warns on `.faa`-only proteins and rare (<1%) GFF3-filtered orphan eggNOG KO rows.
-- **Documentation (`README.md`):** Reorganized with a 4-example Quickstart, clearer stage-by-stage walkthroughs, and a documented `--mgnify_manifest` table.
+- **Direct EBI MGnify downloads (`--mgnify_catalogues`, `--mgnify_cache_dir`):** Pass any comma-separated list of EBI MGnify catalogue IDs, `<biome>/<version>` paths, or official EBI URLs to download, cache, and combine species representatives automatically, with metadata path confinement inside cache/staging roots and source-URL, `Content-Length`, SHA-256, and gzip EOF verification.
+- **Combined prokaryotic + eukaryotic MGnify ingestion (`bin/tethys-ingest-mgnify.py`):** Splices multi-exon eukaryotic GFF3 CDSs using `mRNA`/`transcript` records and KO evidence, validates internal exon phase continuity and trims nonzero 5' initial phase offsets, preserves complete genome bundles before filtering companion siblings, and enforces a strict `<1%` (at `>= 100` KO genes) orphan-KO limit on GFF3 inputs.
+- **Custom empty annotations (`tethys/utils.py`, `bin/tethys-preprocess.py`):** Properly normalizes empty collection literals (`set()`, `[]`, `()`) in custom annotation tables so unannotated genes never produce literal `"set()"` features.
+- **Documentation (`README.md`):** Reorganized with a 4-example Quickstart, motivation summary, stage-by-stage walkthroughs, and a documented `--mgnify_manifest` table.
 
 ## [1.1.0] — EMBL-EBI Pathway Engine, Integrity Hardening & Catalog Scaling
 

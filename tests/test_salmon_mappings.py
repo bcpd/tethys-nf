@@ -130,15 +130,18 @@ class TestSalmonMappings(unittest.TestCase):
             self.assertTrue((out_sam / "s1" / "intermediate" / "mapped.sam").is_file())
             self.assertIn("@HD", (out_sam / "s1" / "intermediate" / "mapped.sam").read_text(encoding="utf-8"))
 
-            # 3) Opt-in BAM without samtools fails explicitly
+            # 3) Opt-in BAM without samtools fails explicitly (also isolate from sibling samtools beside sys.executable)
+            missing_samtools_cmd = [
+                sys.executable, str(REPO / "bin" / "tethys-profile-pathway.py"),
+                "-1", str(r1), "-2", str(r2), "-n", "s1",
+                "-d", str(idx), "-o", str(tmp / "out_bam"),
+                "--salmon_executable", str(fake_salmon),
+                "--salmon_include_mappings", "--alignment_format", "bam",
+            ]
+            if os.path.exists(os.path.join(os.path.dirname(sys.executable), "samtools")):
+                missing_samtools_cmd.extend(["--samtools_executable", str(tmp / "no_such_samtools")])
             res_bam = subprocess.run(
-                [
-                    sys.executable, str(REPO / "bin" / "tethys-profile-pathway.py"),
-                    "-1", str(r1), "-2", str(r2), "-n", "s1",
-                    "-d", str(idx), "-o", str(tmp / "out_bam"),
-                    "--salmon_executable", str(fake_salmon),
-                    "--salmon_include_mappings", "--alignment_format", "bam",
-                ],
+                missing_samtools_cmd,
                 env=stripped_env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=30,
             )
             self.assertNotEqual(res_bam.returncode, 0, res_bam.stdout)

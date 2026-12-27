@@ -40,6 +40,7 @@ __program__ = os.path.split(sys.argv[0])[-1]
 
 
 _SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_VALID_CDS_INDEXING_MODES = {"all_cds", "annotated_only"}
 
 
 def _sha256_file(filepath):
@@ -158,7 +159,15 @@ def validate_merge_inputs(
                     )
                 norm_policy = policy.strip() if isinstance(policy, str) and policy.strip() else None
                 raw_cds_mode = prov.get("cds_indexing_mode")
-                norm_cds_mode = raw_cds_mode.strip() if isinstance(raw_cds_mode, str) and raw_cds_mode.strip() else None
+                if raw_cds_mode is None:
+                    norm_cds_mode = None
+                else:
+                    if not isinstance(raw_cds_mode, str) or raw_cds_mode.strip() not in _VALID_CDS_INDEXING_MODES:
+                        raise ValueError(
+                            f"Invalid 'cds_indexing_mode' at {prov_path}: {raw_cds_mode!r}; "
+                            f"expected one of {sorted(_VALID_CDS_INDEXING_MODES)}"
+                        )
+                    norm_cds_mode = raw_cds_mode.strip()
                 provenance_entries.append((branch_name, sample_id, norm_index_id, norm_policy, prov_path, is_hex_digest, norm_cds_mode))
 
     if require_provenance and missing_provenance:
@@ -179,6 +188,15 @@ def validate_merge_inputs(
         policies = {entry[3] for entry in provenance_entries if entry[3] is not None}
         if len(policies) > 1:
             raise ValueError(f"Mixed detection policies across merged samples: {sorted(policies)}")
+        func_entries = [entry for entry in provenance_entries if entry[0] == "func"]
+        func_with_mode = [entry for entry in func_entries if entry[6] is not None]
+        func_without_mode = [entry for entry in func_entries if entry[6] is None]
+        if func_with_mode and func_without_mode:
+            missing_mode_ids = ", ".join(sorted(entry[1] for entry in func_without_mode))
+            raise ValueError(
+                f"Mixed CDS indexing mode provenance across functional samples "
+                f"(missing 'cds_indexing_mode' for: {missing_mode_ids})"
+            )
         cds_modes = {entry[6] for entry in provenance_entries if entry[6] is not None}
         if len(cds_modes) > 1:
             raise ValueError(f"Mixed CDS indexing modes across merged samples: {sorted(cds_modes)}")
@@ -198,6 +216,27 @@ def validate_merge_inputs(
                         f"Sample provenance index SHA-256 '{recorded_idx_id}' does not match "
                         f"--index_directory md5hashes.json SHA-256 '{expected_idx_sha}'"
                     )
+            cfg_path = Path(index_directory) / "config.json"
+            if cfg_path.is_file():
+                index_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+                expected_cds_mode = index_cfg.get("cds_indexing_mode")
+                if expected_cds_mode is not None:
+                    if not isinstance(expected_cds_mode, str) or expected_cds_mode not in _VALID_CDS_INDEXING_MODES:
+                        raise ValueError(
+                            f"Invalid 'cds_indexing_mode' in {cfg_path}: {expected_cds_mode!r}; "
+                            f"expected one of {sorted(_VALID_CDS_INDEXING_MODES)}"
+                        )
+                    for branch_name, sample_id, _, _, prov_path, _, sample_cds_mode in provenance_entries:
+                        if branch_name == "func" and require_provenance and sample_cds_mode is None:
+                            raise ValueError(
+                                f"Strict provenance at {prov_path} requires 'cds_indexing_mode' "
+                                f"matching index config ({expected_cds_mode!r})"
+                            )
+                        if sample_cds_mode is not None and sample_cds_mode != expected_cds_mode:
+                            raise ValueError(
+                                f"Sample provenance cds_indexing_mode '{sample_cds_mode}' at {prov_path} "
+                                f"does not match --index_directory config.json cds_indexing_mode '{expected_cds_mode}'"
+                            )
     elif cohort_ids:
         logger.warning(
             "No per-sample run_provenance.json found; cross-run index identity is unverified (legacy profile mode)"
