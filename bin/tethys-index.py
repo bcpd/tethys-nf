@@ -228,7 +228,7 @@ def main(args=None):
             annotation_meta = read_json(opts.annotation_metadata)
             if not isinstance(annotation_meta, dict):
                 raise ValueError("--annotation_metadata must contain a JSON object")
-            for key in ("annotation_backend", "annotation_provenance", "gtdb_prefilter"):
+            for key in ("annotation_backend", "annotation_provenance", "gtdb_prefilter", "cds_indexing_mode"):
                 if key in annotation_meta:
                     config[key] = annotation_meta[key]
 

@@ -263,6 +263,8 @@ def verify_smoke_outputs(outdir: Path, expected_samples: list[str]) -> None:
     assert cfg.get("pathway_engine") == "kegg-pathways-completeness", cfg
     assert cfg.get("pathway_db_source") in {"packaged", "local"}, cfg
     assert cfg.get("contains_pathways") is True, cfg
+    assert cfg.get("cds_indexing_mode") == "all_cds", cfg
+    assert cfg.get("number_of_unannotated_genes", 0) > 0, cfg
     assert (idx_dir / "database" / "modules_table.tsv").is_file()
     assert not (idx_dir / "database" / "pathway_to_data.pkl.gz").exists()
 

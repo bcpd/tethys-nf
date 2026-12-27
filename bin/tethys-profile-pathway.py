@@ -371,6 +371,7 @@ def main(args=None):
             branch="func",
             detection_policy="legacy_gt_zero",
             pathway_engine=config.get("pathway_engine"),
+            cds_indexing_mode=config.get("cds_indexing_mode"),
         )
 
     logger.info(f"Completed pathway profiling: {opts.name}")

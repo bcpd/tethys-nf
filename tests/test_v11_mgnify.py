@@ -461,6 +461,7 @@ class MgnifyWorkflowTests(unittest.TestCase):
             "p.add_argument('-f', '--annotation_format', default='custom')\n"
             "p.add_argument('--annotation_metadata', default=None)\n"
             "p.add_argument('--strict_annotations', action='store_true')\n"
+            "p.add_argument('--index_all_cds', action='store_true')\n"
             "args = p.parse_args()\n"
             "out = Path(args.output_directory); out.mkdir(parents=True, exist_ok=True)\n"
             "ko_map = {}\n"
