@@ -545,21 +545,34 @@ def normalizeMgnifyCatalogues(rawValue) {
       if( uri.query || uri.fragment ) {
         throw new IllegalArgumentException("Unexpected query or fragment in --mgnify_catalogues URL: '${tok}'")
       }
-      def p = (uri.path ?: '').replaceAll('^/+|/+$', '')
-      if( p.contains('genome-catalogues/') ) {
-        tok = p.substring(p.indexOf('genome-catalogues/') + 'genome-catalogues/'.length()).replaceAll('^/+|/+$', '')
-      } else if( p.contains('mgnify_genomes/') ) {
-        def segs = p.substring(p.indexOf('mgnify_genomes/') + 'mgnify_genomes/'.length()).split('/').findAll { it }
-        if( segs.size() < 2 ) {
-          throw new IllegalArgumentException("Could not parse <biome>/<version> from MGnify FTP URL: '${tok}'")
+      def host = (uri.host ?: '').toLowerCase()
+      if( !(host in ['www.ebi.ac.uk', 'ebi.ac.uk', 'ftp.ebi.ac.uk']) ) {
+        throw new IllegalArgumentException("Unrecognized EBI MGnify host '${host}' in --mgnify_catalogues URL: '${tok}'")
+      }
+      def rawSegs = (uri.rawPath ?: '').split('/').findAll { it }
+      if( rawSegs.any { it == '.' || it == '..' } ) {
+        throw new IllegalArgumentException("Invalid path traversal in --mgnify_catalogues URL: '${tok}'")
+      }
+      if( rawSegs.contains('genome-catalogues') ) {
+        def idx = rawSegs.indexOf('genome-catalogues')
+        def tail = rawSegs.drop(idx + 1)
+        if( tail.size() != 1 ) {
+          throw new IllegalArgumentException("Expected exactly one catalogue ID after 'genome-catalogues/' in URL: '${tok}'")
         }
-        tok = "${segs[0]}/${segs[1]}"
+        tok = tail[0]
+      } else if( rawSegs.contains('mgnify_genomes') ) {
+        def idx = rawSegs.indexOf('mgnify_genomes')
+        def tail = rawSegs.drop(idx + 1)
+        if( tail.size() != 2 ) {
+          throw new IllegalArgumentException("Expected exactly '<biome>/<version>' after 'mgnify_genomes/' in URL: '${tok}'")
+        }
+        tok = "${tail[0]}/${tail[1]}"
       } else {
         throw new IllegalArgumentException("Unrecognized EBI MGnify catalogue URL: '${tok}'")
       }
     }
     tok = tok.replaceAll('^/+|/+$', '')
-    if( tok.split('/').contains('..') ) {
+    if( tok.split('/').any { it == '.' || it == '..' } ) {
       throw new IllegalArgumentException("Invalid path traversal in --mgnify_catalogues entry: '${part.trim()}'")
     }
     if( !tok.contains('/') ) {
@@ -623,6 +636,12 @@ def validateAnnotationParams(runMode, cloud) {
     normalizeMgnifyCatalogues(params.mgnify_catalogues)
     if( !(runMode in ['build', 'all']) ) {
       throw new IllegalArgumentException("--mgnify_catalogues is only valid in --mode build or --mode all, not '${runMode}'.")
+    }
+  }
+  if( params.mgnify_cache_dir != null ) {
+    def rawCache = params.mgnify_cache_dir.toString().trim()
+    if( !rawCache || rawCache.contains('://') || rawCache.contains('\n') || rawCache.contains('\r') ) {
+      throw new IllegalArgumentException("--mgnify_cache_dir must be a local filesystem directory path, got '${params.mgnify_cache_dir}'")
     }
   }
   if( params.prefilter_min_ani < 0.0 || params.prefilter_min_ani > 100.0 ) {
