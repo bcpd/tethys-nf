@@ -11,18 +11,11 @@ All notable changes to `tethys-nf` are documented in this file.
   - Genomes with ≥1 predicted CDS (even with 0 KO hits) are retained in `Sylph` and `gene_abundances`; only 0-CDS assemblies are excluded.
   - Pass `--index_all_cds false` to restore `v1.1` KO-annotated-only indexing and TPM normalization. `index/config.json` and functional `run_provenance.json` now record `cds_indexing_mode` (`all_cds` vs `annotated_only`), and `tethys-merge.py` rejects merging profiles from mixed CDS indexing modes.
 
-### Improvements & Fixes (since 1.1.0)
-- **Single-environment Micromamba / Conda installation (`environment.yml`):**
-  - Added a unified top-level `environment.yml` bundling Nextflow (`>=26.04.0,<27`), `Pyrodigal`, `Skani`, `KOfamScan`, `Salmon`, `Sylph`, `samtools`, and EMBL-EBI `kegg-pathways-completeness==1.4.4` so users can create and activate one environment once (`micromamba create -y -n tethys-nf -f environment.yml`, or with `--platform osx-64` on Apple Silicon) and run `nextflow run .` directly without `-profile conda` rebuilding per-step `.conda/` caches.
-  - Verified `environment.yml` solve in Linux `x86_64` CI alongside `envs/build.yml` and `envs/tethys.yml`.
-- **Direct EBI MGnify catalogue downloads (`--mgnify_catalogues`, `--mgnify_cache_dir`):**
-  - Added `--mgnify_catalogues` to download and combine species representatives from any comma-separated list of EBI MGnify catalogues (accepting catalogue IDs like `human-skin-v1-0,human-skin-eukaryotes-v1-0`, FTP paths like `human-skin/v1.0,human-oral/v1.0.1`, or full EBI URLs), with `Content-Length` and full gzip-EOF download verification, atomic `.verified` local caching under `--mgnify_cache_dir` (default: `${projectDir}/databases/mgnify`), staged genome handling in `TETHYS_INDEX` / strict annotation checks in `TETHYS_PREPROCESS`, and automatic species/catalogue provenance tracking (`bin/tethys-fetch-mgnify.py`, `modules/fetch_mgnify_catalogues.nf`).
-- **Combined prokaryotic + eukaryotic EBI MGnify ingestion (`bin/tethys-ingest-mgnify.py`):**
-  - `--mgnify_dir` and `--mgnify_manifest` now automatically extract and splice eukaryotic multi-exon CDS features grouped by `Parent=` in EBI GFF3 files so extracted CDS IDs match `*_eggNOG.tsv.gz` transcript queries and `.faa.gz` headers without manual `.ffn.gz` preprocessing.
-  - Ignored additional EBI MGnify companion files during directory discovery (`*_rRNAs.fasta*`, `*_pan-genome*`, `*_antismash.gff*`, `*_crisprcasfinder.gff*`, `*_dbcan.gff*`, `*_defense_finder.gff*`, `*_gecco.gff*`, `*_mobilome.gff*`, `*_sanntis.gff*`, `*_braker.gff*`, `*_metaeuk.gff*`).
-  - Allowed extra proteins present only in `.faa` and rare (<1% on genomes with ≥100 KO genes) EBI GFF3-filtered orphan eggNOG KO rows with explicit stderr warnings and `n_unmapped_ko_genes` tracking, while still rejecting missing-CDS `.faa` files, truncated GFF3s, or >1% KO mismatches.
-- **Documentation (`README.md`):**
-  - Reorganized `README.md` with a concise quickstart covering the four most common workflows (`--mode all`, exact protein deduplication, `--mode profile`, and `--mgnify_dir`), clearer stage-by-stage walkthroughs, and a documented `--mgnify_manifest` column table.
+### Improvements & Fixes
+- **Single Conda/Micromamba environment (`environment.yml`):** One environment bundles Nextflow and all core build/profiling tools (`micromamba create -y -n tethys-nf -f environment.yml`; add `--platform osx-64` on Apple Silicon) so you can run `nextflow run .` directly without `-profile conda`.
+- **Direct EBI MGnify downloads (`--mgnify_catalogues`, `--mgnify_cache_dir`):** Pass any comma-separated list of EBI MGnify catalogue IDs, `<biome>/<version>` paths, or URLs to download, verify (`Content-Length` + gzip EOF), cache, and combine species representatives automatically.
+- **Combined prokaryotic + eukaryotic MGnify ingestion (`bin/tethys-ingest-mgnify.py`):** Automatically splices multi-exon eukaryotic GFF3 CDSs grouped by `Parent=`, ignores EBI companion files, and warns on `.faa`-only proteins and rare (<1%) GFF3-filtered orphan eggNOG KO rows.
+- **Documentation (`README.md`):** Reorganized with a 4-example Quickstart, clearer stage-by-stage walkthroughs, and a documented `--mgnify_manifest` table.
 
 ## [1.1.0] — EMBL-EBI Pathway Engine, Integrity Hardening & Catalog Scaling
 
