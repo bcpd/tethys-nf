@@ -2,7 +2,7 @@
 
 All notable changes to `tethys-nf` are documented in this file.
 
-## [Unreleased] (1.2.0.dev0)
+## [1.2.0] — Full-CDS Indexing, Unified Environment & Direct EBI MGnify Catalogues
 
 ### Breaking / Semantic Changes
 - **Index all predicted CDSs by default (`--index_all_cds true`):**
