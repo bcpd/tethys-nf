@@ -384,6 +384,7 @@ def verify_smoke_outputs(outdir: Path, expected_samples: list[str]) -> None:
     print(
         f"[smoke-verify] OK: {len(required_ncs)} NetCDFs verified, "
         f"pathway_engine={cfg['pathway_engine']}=={cfg.get('pathway_engine_version')}, "
+        f"cds_indexing_mode={cfg.get('cds_indexing_mode')}, "
         f"M00008 coverage=1.0, prevalence dtype=int32"
     )
 

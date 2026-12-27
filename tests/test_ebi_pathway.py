@@ -542,6 +542,7 @@ class TestEbiProfileEndToEnd(unittest.TestCase):
 
             env = {
                 **os.environ,
+                "PATH": f"{root / 'bin'}:{os.environ.get('PATH', '')}",
                 "NXF_OFFLINE": "true",
                 "NXF_DISABLE_CHECK_LATEST": "true",
             }

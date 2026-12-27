@@ -1037,6 +1037,8 @@ class MgnifyFetchCliTests(unittest.TestCase):
             "../human-skin/v1.0",
             "human skin/v1.0",
             "https://example.org/other/path",
+            "https://evil.example/metagenomics/genome-catalogues/human-skin-v1-0",
+            "https://ftp.ebi.ac.uk/pub/databases/metagenomics/mgnify_genomes/human-skin/v1.0/extra",
             "https://www.ebi.ac.uk/metagenomics/genome-catalogues/human-skin-v1-0?foo=bar",
         ):
             with self.assertRaises(ValueError, msg=f"Expected rejection for {bad!r}"):
@@ -1221,6 +1223,396 @@ class MgnifyFetchCliTests(unittest.TestCase):
             p_fail = self._run_ingest("--mgnify_dir", str(d_ok), "-o", str(tmp / "out_fail"))
             self.assertNotEqual(p_fail.returncode, 0)
             self.assertIn("Could not map all eggNOG KO queries", p_fail.stderr)
+
+    def test_fetch_rejects_hostile_metadata_paths_before_per_genome_io(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            ftp_root = tmp / "mock_ftp"
+            cat = ftp_root / "human-skin" / "v1.0"
+            cat.mkdir(parents=True)
+            server, base_url, req_log = _start_mock_http_server(ftp_root)
+            self.addCleanup(server.shutdown)
+            self.addCleanup(server.server_close)
+
+            sentinel_cache = tmp / "escape.fna"
+            sentinel_cache.write_text("KEEP_ME\n", encoding="utf-8")
+            sentinel_out = tmp / "escape_out.fna"
+            sentinel_out.write_text("KEEP_OUT\n", encoding="utf-8")
+
+            hostile_tables = [
+                "Genome\tSpecies_rep\tLineage\tFTP_download\n../escape\t../escape\td__Bacteria\t\n",
+                "Genome\tSpecies_rep\tLineage\tFTP_download\n/tmp/escape\t/tmp/escape\td__Bacteria\t\n",
+                (
+                    "Genome\tSpecies_rep\tLineage\tFTP_download\n"
+                    "MGYG000514283\tMGYG000514283\td__Bacteria\t"
+                    "ftp://example/all_genomes/../../evil/MGYG000514283/genomes1/MGYG000514283.gff.gz\n"
+                ),
+            ]
+            for idx_case, table_text in enumerate(hostile_tables):
+                req_log.clear()
+                (cat / "genomes-all_metadata.tsv").write_text(table_text, encoding="utf-8")
+                cache_dir = tmp / f"cache_{idx_case}"
+                out_dir = tmp / f"out_{idx_case}"
+                proc = self._run_fetch(
+                    "--catalogues", "human-skin-v1-0",
+                    "--cache_dir", str(cache_dir),
+                    "--base_url", base_url,
+                    "-o", str(out_dir),
+                )
+                self.assertNotEqual(proc.returncode, 0, f"Hostile case {idx_case} must fail")
+                self.assertEqual(sentinel_cache.read_text(encoding="utf-8"), "KEEP_ME\n")
+                self.assertEqual(sentinel_out.read_text(encoding="utf-8"), "KEEP_OUT\n")
+                # Only metadata fetch allowed; zero per-genome requests may be issued
+                self.assertFalse(
+                    any("species_catalogue" in p for p in req_log),
+                    f"Unexpected per-genome requests on hostile metadata case {idx_case}: {req_log}",
+                )
+
+    def test_fetch_cache_head_unavailable_corruption_origin_html_zlib_and_mixed_metadata(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            ftp_root = tmp / "mock_ftp"
+            _build_mock_ebi_ftp(ftp_root)
+
+            # 1) Unmarked 3-byte file when server rejects HEAD (405) -> MUST re-fetch via GET (never certify 3 bytes)
+            get_paths: list[str] = []
+
+            class _NoHeadHandler(http.server.SimpleHTTPRequestHandler):
+                def do_HEAD(self):
+                    self.send_response(405)
+                    self.end_headers()
+
+                def do_GET(self):
+                    get_paths.append(self.path)
+                    super().do_GET()
+
+                def log_message(self, fmt, *args):
+                    pass
+
+            nohead_srv = http.server.ThreadingHTTPServer(
+                ("127.0.0.1", 0),
+                functools.partial(_NoHeadHandler, directory=str(ftp_root)),
+            )
+            threading.Thread(target=nohead_srv.serve_forever, daemon=True).start()
+            self.addCleanup(nohead_srv.shutdown)
+            self.addCleanup(nohead_srv.server_close)
+            nohead_url = f"http://127.0.0.1:{nohead_srv.server_address[1]}"
+
+            cache_nh = tmp / "cache_nohead"
+            cached_gff = (
+                cache_nh / "human-skin" / "v1.0" / "species_catalogue"
+                / "MGYG0005142" / "MGYG000514283" / "genome" / "MGYG000514283.gff"
+            )
+            cached_gff.parent.mkdir(parents=True, exist_ok=True)
+            cached_gff.write_bytes(b"bad")
+            p_nh = self._run_fetch(
+                "--catalogues", "human-skin-v1-0",
+                "--cache_dir", str(cache_nh),
+                "--base_url", nohead_url,
+                "-o", str(tmp / "out_nohead"),
+            )
+            self.assertEqual(p_nh.returncode, 0, msg=p_nh.stderr)
+            self.assertIn("MGYG000514283_00001", cached_gff.read_text(encoding="utf-8"))
+            self.assertTrue(any(p.endswith("MGYG000514283.gff") for p in get_paths))
+
+            # Clean second run on the same origin must require ZERO GETs
+            get_paths.clear()
+            p_nh2 = self._run_fetch(
+                "--catalogues", "human-skin-v1-0",
+                "--cache_dir", str(cache_nh),
+                "--base_url", nohead_url,
+                "-o", str(tmp / "out_nohead_2"),
+            )
+            self.assertEqual(p_nh2.returncode, 0, msg=p_nh2.stderr)
+            self.assertEqual(get_paths, [], f"Expected zero GETs on clean cached rerun, got {get_paths}")
+
+            # 2) Same-size corruption of a verified cached file -> SHA-256 mismatch detected and re-fetched
+            orig_bytes = cached_gff.read_bytes()
+            corrupt_bytes = b"X" * len(orig_bytes)
+            cached_gff.write_bytes(corrupt_bytes)
+            p_corrupt = self._run_fetch(
+                "--catalogues", "human-skin-v1-0",
+                "--cache_dir", str(cache_nh),
+                "--base_url", nohead_url,
+                "-o", str(tmp / "out_corrupt_repair"),
+            )
+            self.assertEqual(p_corrupt.returncode, 0, msg=p_corrupt.stderr)
+            self.assertEqual(cached_gff.read_bytes(), orig_bytes)
+            self.assertTrue(any(p.endswith("MGYG000514283.gff") for p in get_paths))
+
+            # 3) Changed base_url (unreachable origin) must NOT silently trust cached files from prior origin
+            p_origin = self._run_fetch(
+                "--catalogues", "human-skin-v1-0",
+                "--cache_dir", str(cache_nh),
+                "--base_url", "http://127.0.0.1:1",
+                "--retries", "1",
+                "-o", str(tmp / "out_wrong_origin"),
+            )
+            self.assertNotEqual(p_origin.returncode, 0)
+
+            # 4) HTML body served as application/octet-stream + corrupt DEFLATE (zlib.error) must be rejected cleanly
+            class _BadPayloadHandler(http.server.BaseHTTPRequestHandler):
+                mode = "html"
+
+                def do_GET(self):
+                    rel = self.path.lstrip("/")
+                    fpath = ftp_root / rel
+                    if not fpath.is_file():
+                        self.send_response(404)
+                        self.end_headers()
+                        return
+                    if rel.endswith(".fna.gz") and self.mode == "zlib":
+                        # Valid 10-byte gzip header followed by garbage DEFLATE bytes -> triggers zlib.error
+                        payload = b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x03\xff\xff\xff\xff\x00\x00"
+                    elif rel.endswith(".fna") and self.mode == "html":
+                        payload = b"<!DOCTYPE html><html><body>Maintenance</body></html>"
+                    else:
+                        payload = fpath.read_bytes()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/octet-stream")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+
+                def log_message(self, fmt, *args):
+                    pass
+
+            bad_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _BadPayloadHandler)
+            threading.Thread(target=bad_srv.serve_forever, daemon=True).start()
+            self.addCleanup(bad_srv.shutdown)
+            self.addCleanup(bad_srv.server_close)
+            bad_url = f"http://127.0.0.1:{bad_srv.server_address[1]}"
+
+            _BadPayloadHandler.mode = "html"
+            p_html = self._run_fetch(
+                "--catalogues", "human-skin-v1-0",
+                "--cache_dir", str(tmp / "cache_html"),
+                "--base_url", bad_url,
+                "--retries", "1",
+                "-o", str(tmp / "out_html"),
+            )
+            self.assertNotEqual(p_html.returncode, 0)
+            self.assertIn("HTML", p_html.stderr)
+
+            _BadPayloadHandler.mode = "zlib"
+            cache_zlib = tmp / "cache_zlib"
+            p_zlib = self._run_fetch(
+                "--catalogues", "human-skin-eukaryotes-v1-0",
+                "--cache_dir", str(cache_zlib),
+                "--base_url", bad_url,
+                "--retries", "1",
+                "-o", str(tmp / "out_zlib"),
+            )
+            self.assertNotEqual(p_zlib.returncode, 0)
+            self.assertIn("not valid gzip", p_zlib.stderr)
+            self.assertEqual(list(cache_zlib.rglob("*.part")), [])
+
+            # 5) Mixed metadata: species A has explicit rep row, species B appears only via member row -> BOTH kept
+            import importlib.util
+
+            spec = importlib.util.spec_from_file_location("tethys_fetch_mgnify_meta", FETCH_SCRIPT)
+            assert spec and spec.loader
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            mixed_meta = tmp / "mixed_meta.tsv"
+            mixed_meta.write_text(
+                "Genome\tSpecies_rep\tLineage\tFTP_download\n"
+                "MGYG000000001\tMGYG000000001\td__Bacteria;s__A\t\n"
+                "MGYG000000099\tMGYG000000002\td__Bacteria;s__B\t\n",
+                encoding="utf-8",
+            )
+            parsed_reps = mod._parse_species_reps(mixed_meta)
+            self.assertEqual([r["genome_id"] for r in parsed_reps], ["MGYG000000001", "MGYG000000002"])
+
+    def test_ingest_orphan_ko_strict_one_percent_boundaries(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+
+            def _make_bundle(name: str, n_cds: int, n_orphans: int, use_ffn: bool = False) -> Path:
+                d = tmp / name
+                d.mkdir()
+                seq = "ATGAAACCC" * (n_cds + 2)
+                (d / "G1.fna").write_text(f">c1\n{seq}\n", encoding="utf-8")
+                egg_lines = ["#query\tKEGG_ko"]
+                if use_ffn:
+                    ffn_lines = []
+                    for i in range(1, n_cds + 1):
+                        ffn_lines.append(f">G1_{i:05d}\nATGAAACCC")
+                        egg_lines.append(f"G1_{i:05d}\tko:K00001")
+                    (d / "G1.ffn").write_text("\n".join(ffn_lines) + "\n", encoding="utf-8")
+                else:
+                    gff_lines = ["##gff-version 3"]
+                    for i in range(1, n_cds + 1):
+                        s = (i - 1) * 9 + 1
+                        gff_lines.append(f"c1\tProdigal\tCDS\t{s}\t{s+8}\t.\t+\t0\tID=G1_{i:05d}")
+                        egg_lines.append(f"G1_{i:05d}\tko:K00001")
+                    (d / "G1.gff").write_text("\n".join(gff_lines) + "\n", encoding="utf-8")
+                for j in range(1, n_orphans + 1):
+                    egg_lines.append(f"G1_ORPHAN_{j:03d}\tko:K00002")
+                (d / "G1_eggNOG.tsv").write_text("\n".join(egg_lines) + "\n", encoding="utf-8")
+                return d
+
+            # 1 / 101 (< 1%) -> accept
+            p_101 = self._run_ingest("--mgnify_dir", str(_make_bundle("b_1_101", 100, 1)), "-o", str(tmp / "o_101"))
+            self.assertEqual(p_101.returncode, 0, msg=p_101.stderr)
+
+            # 1 / 100 (== 1%), 2 / 100, 5 / 100, 1 / 99, and explicit .ffn 1 / 101 -> ALL rejected
+            for label, n_cds, n_orph, use_ffn in (
+                ("b_1_100", 99, 1, False),
+                ("b_2_100", 98, 2, False),
+                ("b_5_100", 95, 5, False),
+                ("b_1_99", 98, 1, False),
+                ("b_ffn_1_101", 100, 1, True),
+            ):
+                proc = self._run_ingest(
+                    "--mgnify_dir", str(_make_bundle(label, n_cds, n_orph, use_ffn=use_ffn)),
+                    "-o", str(tmp / f"o_{label}"),
+                )
+                self.assertNotEqual(proc.returncode, 0, f"Expected rejection for {label}")
+
+    def test_ingest_gff3_initial_phase_trimming_and_internal_phase_continuity(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            d = tmp / "phase_ok"
+            d.mkdir()
+            # Contig c1:
+            # 1..7   = AATGCCC  (+ strand, phase=1 -> trim 1 leading 'A' -> ATGCCC)
+            # 8..15  = GGATGGGG (+ strand, phase=2 -> trim 2 leading 'GG' -> ATGGGG)
+            # 16..22 = TTTCATC  (- strand, phase=1 -> revcomp='GATGAAA', trim 1 leading 'G' -> ATGAAA)
+            # Multi-exon + strand:
+            #   exon1 = 23..27 (len 5) = CATGA, phase=1 -> 4 in-frame bases ATGA (1 base left over -> next phase = 2)
+            #   intron = 28..30 = NNN
+            #   exon2 = 31..35 (len 5) = AACCC, phase=2 -> spliced CATGAAACCC, trim initial phase 1 -> ATGAAACCC
+            (d / "G1.fna").write_text(">c1\nAATGCCCGGATGGGGTTTCATCCATGANNNAACCC\n", encoding="utf-8")
+            (d / "G1.gff").write_text(
+                "##gff-version 3\n"
+                "c1\tBRAKER\tmRNA\t1\t7\t.\t+\t.\tID=tx1\n"
+                "c1\tBRAKER\tCDS\t1\t7\t.\t+\t1\tID=tx1.cds1;Parent=tx1\n"
+                "c1\tBRAKER\tmRNA\t8\t15\t.\t+\t.\tID=tx2\n"
+                "c1\tBRAKER\tCDS\t8\t15\t.\t+\t2\tID=tx2.cds1;Parent=tx2\n"
+                "c1\tBRAKER\tmRNA\t16\t22\t.\t-\t.\tID=tx3\n"
+                "c1\tBRAKER\tCDS\t16\t22\t.\t-\t1\tID=tx3.cds1;Parent=tx3\n"
+                "c1\tBRAKER\tmRNA\t23\t35\t.\t+\t.\tID=tx4\n"
+                "c1\tBRAKER\tCDS\t23\t27\t.\t+\t1\tID=tx4.cds1;Parent=tx4\n"
+                "c1\tBRAKER\tCDS\t31\t35\t.\t+\t2\tID=tx4.cds2;Parent=tx4\n",
+                encoding="utf-8",
+            )
+            (d / "G1_eggNOG.tsv").write_text(
+                "#query\tKEGG_ko\ntx1\tko:K00001\ntx2\tko:K00002\ntx3\tko:K00003\ntx4\tko:K00004\n",
+                encoding="utf-8",
+            )
+            out = tmp / "out_phase"
+            p = self._run_ingest("--mgnify_dir", str(d), "-o", str(out))
+            self.assertEqual(p.returncode, 0, msg=p.stderr)
+            self.assertEqual(
+                (out / "cds" / "G1.ffn").read_text(encoding="utf-8"),
+                ">tx1\nATGCCC\n>tx2\nATGGGG\n>tx3\nATGAAA\n>tx4\nATGAAACCC\n",
+            )
+
+            # Inconsistent internal exon phase (exon2 phase=0 instead of 2) MUST be rejected
+            d_bad = tmp / "phase_bad"
+            d_bad.mkdir()
+            shutil.copy(d / "G1.fna", d_bad / "G1.fna")
+            (d_bad / "G1.gff").write_text(
+                "##gff-version 3\n"
+                "c1\tBRAKER\tmRNA\t23\t35\t.\t+\t.\tID=tx4\n"
+                "c1\tBRAKER\tCDS\t23\t27\t.\t+\t1\tID=tx4.cds1;Parent=tx4\n"
+                "c1\tBRAKER\tCDS\t31\t35\t.\t+\t0\tID=tx4.cds2;Parent=tx4\n",
+                encoding="utf-8",
+            )
+            (d_bad / "G1_eggNOG.tsv").write_text("#query\tKEGG_ko\ntx4\tko:K00004\n", encoding="utf-8")
+            p_bad = self._run_ingest("--mgnify_dir", str(d_bad), "-o", str(tmp / "out_phase_bad"))
+            self.assertNotEqual(p_bad.returncode, 0)
+            self.assertIn("phase", p_bad.stderr.lower())
+
+    def test_ingest_gff3_shared_parent_namespace_and_complete_bundle_companion_filter(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+
+            # 1) Shared non-transcript Parent on two distinct prokaryotic CDSs WITH matching KO IDs -> keep both separate
+            d_ko = tmp / "shared_parent_ko"
+            d_ko.mkdir()
+            (d_ko / "P1.fna").write_text(">c1\nATGAAAATGGGG\n", encoding="utf-8")
+            (d_ko / "P1.gff").write_text(
+                "##gff-version 3\n"
+                "c1\tProkka\tCDS\t1\t6\t.\t+\t0\tID=P1_1;Parent=operon1\n"
+                "c1\tProkka\tCDS\t7\t12\t.\t+\t0\tID=P1_2;Parent=operon1\n",
+                encoding="utf-8",
+            )
+            (d_ko / "P1_eggNOG.tsv").write_text(
+                "#query\tKEGG_ko\nP1_1\tko:K00001\nP1_2\tko:K00002\n",
+                encoding="utf-8",
+            )
+            o_ko = tmp / "o_shared_ko"
+            p_ko = self._run_ingest("--mgnify_dir", str(d_ko), "-o", str(o_ko))
+            self.assertEqual(p_ko.returncode, 0, msg=p_ko.stderr)
+            self.assertEqual((o_ko / "cds" / "P1.ffn").read_text(encoding="utf-8"), ">P1_1\nATGAAA\n>P1_2\nATGGGG\n")
+
+            # 2) Same shared non-transcript Parent with ZERO KOs -> still keep both separate (never collapse!)
+            d_noko = tmp / "shared_parent_noko"
+            d_noko.mkdir()
+            shutil.copy(d_ko / "P1.fna", d_noko / "P1.fna")
+            shutil.copy(d_ko / "P1.gff", d_noko / "P1.gff")
+            (d_noko / "P1_eggNOG.tsv").write_text("#query\tKEGG_ko\nP1_1\t-\n", encoding="utf-8")
+            o_noko = tmp / "o_shared_noko"
+            p_noko = self._run_ingest("--mgnify_dir", str(d_noko), "-o", str(o_noko))
+            self.assertEqual(p_noko.returncode, 0, msg=p_noko.stderr)
+            self.assertEqual((o_noko / "cds" / "P1.ffn").read_text(encoding="utf-8"), ">P1_1\nATGAAA\n>P1_2\nATGGGG\n")
+
+            # 3) Zero-KO multi-exon transcript WITH mRNA record -> spliced by Parent
+            d_euk_noko = tmp / "euk_noko"
+            d_euk_noko.mkdir()
+            (d_euk_noko / "E1.fna").write_text(">c1\nATGNNNCCC\n", encoding="utf-8")
+            (d_euk_noko / "E1.gff").write_text(
+                "##gff-version 3\n"
+                "c1\tBRAKER\tmRNA\t1\t9\t.\t+\t.\tID=E1_t1\n"
+                "c1\tBRAKER\tCDS\t1\t3\t.\t+\t0\tID=E1_t1.cds1;Parent=E1_t1\n"
+                "c1\tBRAKER\tCDS\t7\t9\t.\t+\t0\tID=E1_t1.cds2;Parent=E1_t1\n",
+                encoding="utf-8",
+            )
+            (d_euk_noko / "E1_eggNOG.tsv").write_text("#query\tKEGG_ko\nE1_t1\t-\n", encoding="utf-8")
+            o_euk = tmp / "o_euk_noko"
+            p_euk = self._run_ingest("--mgnify_dir", str(d_euk_noko), "-o", str(o_euk))
+            self.assertEqual(p_euk.returncode, 0, msg=p_euk.stderr)
+            self.assertEqual((o_euk / "cds" / "E1.ffn").read_text(encoding="utf-8"), ">E1_t1\nATGCCC\n")
+
+            # 4) Zero-KO lone exon with multi-parent Parent=tx1,tx2 and NO mRNA records -> reject cleanly
+            d_mp = tmp / "multi_parent_ambig"
+            d_mp.mkdir()
+            (d_mp / "E2.fna").write_text(">c1\nATGCCC\n", encoding="utf-8")
+            (d_mp / "E2.gff").write_text(
+                "##gff-version 3\n"
+                "c1\tBRAKER\tCDS\t1\t6\t.\t+\t0\tID=E2.cds1;Parent=tx1,tx2\n",
+                encoding="utf-8",
+            )
+            (d_mp / "E2_eggNOG.tsv").write_text("#query\tKEGG_ko\nE2\t-\n", encoding="utf-8")
+            p_mp = self._run_ingest("--mgnify_dir", str(d_mp), "-o", str(tmp / "o_mp"))
+            self.assertNotEqual(p_mp.returncode, 0)
+            self.assertIn("multi-parent", p_mp.stderr.lower())
+
+            # 5) Complete-bundle-first companion filtering: G, my_genes, my_cds, my_metAEuk all survive;
+            #    companions G_tRNAs.fasta, G_pan-genome_v1.fna, G_antismash_regions.gff ignored cleanly
+            d_comp = tmp / "companions"
+            d_comp.mkdir()
+            for stem in ("G", "my_genes", "my_cds", "my_metAEuk"):
+                (d_comp / f"{stem}.fna").write_text(">c1\nATGAAA\n", encoding="utf-8")
+                (d_comp / f"{stem}.gff").write_text(
+                    f"##gff-version 3\nc1\tP\tCDS\t1\t6\t.\t+\t0\tID={stem}_1\n",
+                    encoding="utf-8",
+                )
+                (d_comp / f"{stem}_eggNOG.tsv").write_text(
+                    f"#query\tKEGG_ko\n{stem}_1\tko:K00001\n",
+                    encoding="utf-8",
+                )
+            for comp in ("G_tRNAs.fasta", "G_pan-genome_v1.fna", "G_antismash_regions.gff", "G_rRNAs.fasta"):
+                (d_comp / comp).write_text("ignored companion\n", encoding="utf-8")
+            o_comp = tmp / "o_comp"
+            p_comp = self._run_ingest("--mgnify_dir", str(d_comp), "-o", str(o_comp))
+            self.assertEqual(p_comp.returncode, 0, msg=p_comp.stderr)
+            self.assertEqual(
+                sorted(p.stem for p in (o_comp / "assemblies").iterdir()),
+                ["G", "my_cds", "my_genes", "my_metAEuk"],
+            )
 
 
 if __name__ == "__main__":

@@ -113,9 +113,32 @@ jobs:
             --kofam_cpus 2 \
             --outdir /tmp/tethys-smoke-results
 
-      - name: Verify real-binary NetCDF outputs and EBI M00008 completeness
+      - name: Verify real-binary NetCDF outputs and EBI M00008 completeness (-profile conda,linux)
         shell: bash -el {0}
         run: |
           micromamba run -n tethys-runtime python benchmarks/smoke/build_smoke_fixture.py \
             --verify_outdir /tmp/tethys-smoke-results \
+            --expected_samples sample_1,sample_2
+
+      - name: Run end-to-end real-binary tethys-nf in activated unified environment (no -profile conda)
+        shell: bash -el {0}
+        run: |
+          micromamba run -n tethys-unified nextflow run . \
+            -c /tmp/ci-resources.config \
+            -ansi-log false \
+            --mode all \
+            --genomes_dir /tmp/tethys-smoke-fixture/genomes \
+            --samplesheet /tmp/tethys-smoke-fixture/samplesheet.csv \
+            --kofam_db /tmp/tethys-smoke-fixture/kofam_db \
+            --pathway_db packaged \
+            --skip_checkm2 true \
+            --threads 4 \
+            --kofam_cpus 2 \
+            --outdir /tmp/tethys-smoke-unified-results
+
+      - name: Verify real-binary NetCDF outputs from unified environment
+        shell: bash -el {0}
+        run: |
+          micromamba run -n tethys-unified python benchmarks/smoke/build_smoke_fixture.py \
+            --verify_outdir /tmp/tethys-smoke-unified-results \
             --expected_samples sample_1,sample_2
