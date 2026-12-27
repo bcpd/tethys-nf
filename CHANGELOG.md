@@ -2,9 +2,16 @@
 
 All notable changes to `tethys-nf` are documented in this file.
 
-## [Unreleased]
+## [Unreleased] (1.2.0.dev0)
 
-### Improvements & Fixes
+### Breaking / Semantic Changes
+- **Index all predicted CDSs by default (`--index_all_cds true`):**
+  - `TETHYS_PREPROCESS` and `TETHYS_INDEX` now index **all** predicted CDSs (both KO-annotated and unannotated CDSs) in `Salmon` by default across custom (`--genomes_dir`), GTDB (`--gtdb_syldb`), and MGnify (`--mgnify_*`) catalogs.
+  - Unannotated CDSs act as mapping targets/decoys (preventing reads from unannotated genes from mis-mapping onto KO-annotated genes), normalize `TPM` across the full coding metagenome instead of KO-annotated CDSs only, remain available in per-sample `gene_abundances.genomes.*.parquet`, and are skipped cleanly during KO and KEGG pathway aggregation.
+  - Genomes with ≥1 predicted CDS (even with 0 KO hits) are retained in `Sylph` and `gene_abundances`; only 0-CDS assemblies are excluded.
+  - Pass `--index_all_cds false` to restore `v1.1` KO-annotated-only indexing and TPM normalization. `index/config.json` and functional `run_provenance.json` now record `cds_indexing_mode` (`all_cds` vs `annotated_only`), and `tethys-merge.py` rejects merging profiles from mixed CDS indexing modes.
+
+### Improvements & Fixes (since 1.1.0)
 - **Single-environment Micromamba / Conda installation (`environment.yml`):**
   - Added a unified top-level `environment.yml` bundling Nextflow (`>=26.04.0,<27`), `Pyrodigal`, `Skani`, `KOfamScan`, `Salmon`, `Sylph`, `samtools`, and EMBL-EBI `kegg-pathways-completeness==1.4.4` so users can create and activate one environment once (`micromamba create -y -n tethys-nf -f environment.yml`, or with `--platform osx-64` on Apple Silicon) and run `nextflow run .` directly without `-profile conda` rebuilding per-step `.conda/` caches.
   - Verified `environment.yml` solve in Linux `x86_64` CI alongside `envs/build.yml` and `envs/tethys.yml`.

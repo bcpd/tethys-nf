@@ -116,7 +116,7 @@ The sections below walk through the inputs, each pipeline stage, scaling options
 ## 1. Prepare inputs and databases
 
 ### Genomes (`--genomes_dir`)
-Place uncompressed assemblies (`.fna`, `.fa`, or `.fasta`) in a directory (subdirectories are searched recursively). Every genome must have a unique filename and stem, and every CDS ID must be unique. Genomes with zero KO hits are excluded from the index and listed in `build/tethys/preprocess/genomes_excluded.list`.
+Place uncompressed assemblies (`.fna`, `.fa`, or `.fasta`) in a directory (subdirectories are searched recursively). Every genome must have a unique filename and stem, and every CDS ID must be unique. By default (`--index_all_cds true`), every genome with ≥1 predicted CDS is retained in the index (only 0-CDS assemblies are excluded into `build/tethys/preprocess/genomes_excluded.list`); passing `--index_all_cds false` restores `v1.1` behavior where zero-KO genomes are excluded.
 
 ### Paired-end reads (`--samplesheet`)
 Provide a CSV with header `sample_id,fastq_1,fastq_2` (quality-trim and remove host reads beforehand; `.fastq.gz` / `.fq.gz` are expected):
@@ -155,7 +155,7 @@ Building runs four steps and writes a reusable index to `my_catalog/build/tethys
 1. **Gene calling (`Pyrodigal`):** Predicts coding sequences (`.ffn`, `.faa`, `.gff`) for each assembly.
 2. **Species clustering (`Skani`):** Clusters closely related genomes into connected components (`PSLC-00001`, `PSLC-00002`, …) where each edge clears ≥95% ANI and `max(AF_ref, AF_query) ≥ 50%` aligned fraction.
 3. **Functional annotation (`KOfamScan`):** Assigns KEGG Orthologs (KOs) to predicted proteins.
-4. **Unified indexing (`Salmon` + `Sylph`):** Indexes every retained genome's KO-annotated CDSs in `Salmon` (`--keepDuplicates`, preserving pangenome copies without resolving reads that map ambiguously across identical copies) and sketches every retained whole-genome assembly in `Sylph` (`database/genomes.syldb`).
+4. **Unified indexing (`Salmon` + `Sylph`):** By default (`--index_all_cds true`), indexes **all** predicted CDSs from every retained genome in `Salmon` (`--keepDuplicates`, preserving pangenome copies without resolving reads that map ambiguously across identical copies) and sketches every retained whole-genome assembly in `Sylph` (`database/genomes.syldb`). Indexing unannotated CDSs prevents reads from unannotated genes from mis-mapping onto similar KO-annotated genes and normalizes `TPM` across the full coding metagenome rather than KO-annotated CDSs only (pass `--index_all_cds false` for `v1.1` KO-only indexing).
 
 Each built index records `config.json` (annotation and pathway provenance) and `md5hashes.json` (relative MD5 checksums covering `config.json`, `database/*`, and all `salmon_index/*` files, excluding mutable `logs/` and `tmp/`). Because paths are index-relative, you can move the index directory anywhere and still verify it—optionally pinning its SHA-256 with `--index_manifest_sha256`. Standalone `bin/tethys-index.py --update_with_genomes` stages updates and restores the original index if a step fails.
 
@@ -173,9 +173,9 @@ Each sample is profiled along two independent branches and then merged automatic
 
 - **Taxonomic profiling (`Sylph`):** Estimates `taxonomic_abundance` and `sequence_abundance` against retained whole-genome assemblies, reported per genome and summed per species cluster.
 - **Functional profiling (`Salmon` + EMBL-EBI `kegg-pathways-completeness==1.4.4`):**
-  - Quantifies gene read counts and TPMs against KO-annotated CDSs and aggregates them to KOs (splitting per-gene counts across a gene's KOs by default).
+  - Quantifies gene read counts and TPMs against all indexed CDSs (all predicted CDSs by default via `--index_all_cds true`, or KO-annotated CDSs only with `--index_all_cds false`) and aggregates KO-annotated CDSs to KOs (splitting per-gene counts across a gene's KOs by default). Unannotated CDSs remain in `gene_abundances.genomes.*.parquet` and are skipped during KO/pathway aggregation.
   - Calls a KO present when estimated reads `> 0`. Fractional Salmon EM assignments across ambiguous references can inflate low-abundance KO detection; pass `--salmon_include_mappings true` (with `--salmon_alignment_format sam|bam|sorted.bam`) to retain alignments for inspection.
-  - Because `Sylph` profiles whole genomes and `Salmon` profiles KO-annotated CDSs independently, a functional hit does not require `Sylph` detection of the same genome, and vice versa.
+  - Because `Sylph` profiles whole genomes and `Salmon` profiles indexed CDSs independently, a functional hit does not require `Sylph` detection of the same genome, and vice versa.
   - Scores KEGG module coverage in `[0.0, 1.0]` directly from plain-text `modules_table.tsv` (zero pathway pickle loading). Multi-subunit complexes (`+`) receive proportional credit (`1/k` per subunit), while optional subunits (`-Kxxxxx`) and unknown steps (`--`) carry weight `0`. At the species-cluster level, `feature_prevalence` counts member genomes with a detected KO (`feature_prevalence-ratio` divides by total indexed genomes in the cluster), and pathway coverage is recomputed on the cluster's KO union.
   - Nested module references are not evaluated recursively: with KO-only inputs, 6 wholly nested super-modules (`M00611`–`M00614`, `M00617`–`M00618`) score `0` and 2 mixed definitions (`M00615`, `M00616`) cap at `0.5`. In packaged EBI `1.4.4`, `M01062` also caps at `0.75` due to an upstream trailing-space parsing quirk.
   - Module abundance sums the abundances of all KOs linked to a module (including shared, optional, and alternative KOs). Module abundances are therefore not additive across modules and should not be interpreted as metabolic activity or flux.
@@ -382,6 +382,7 @@ Legacy `-profile awsbatch` (`linux/amd64`, S3, frozen `database.pkl.gz`, `--skip
 | `--mmseqs_cov_mode` | `0` | MMseqs2 `linclust` `--cov-mode` (`0` bidirectional, `1` target, `2` query) |
 | `--annotation_chunk_size` | `0` | Split clustered representative `.faa` into chunks of N proteins (`0` = single chunk) |
 | `--record_annotation_provenance` | `true` | Record `annotation_backend` and DB version/checksum in `index/config.json` (always off on `awsbatch`) |
+| `--index_all_cds` | `true` | Index all predicted CDSs in Salmon (including unannotated CDSs as decoys/full-coding TPM denominator); set `false` for `v1.1` KO-annotated-only indexing |
 | `--full_db_checksum` | `false` | Compute full-file SHA-256 on large DB files and Nextflow `-resume` input trees instead of fast size/mtime sampling |
 
 </details>
