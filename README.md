@@ -96,7 +96,7 @@ nextflow run . -resume \
   --outdir ./new_cohort_results
 ```
 
-### 4. Profile against pre-annotated EBI MGnify genomes *(experimental)*
+### 4. Profile against pre-annotated EBI MGnify genomes
 Skip `Pyrodigal` and `KOfamScan` (no KOfam database needed) by listing one or more EBI MGnify catalogues with `--mgnify_catalogues` (downloaded and cached automatically), or point to local files with `--mgnify_dir` / `--mgnify_manifest`:
 
 ```bash
@@ -252,7 +252,7 @@ nextflow run . -profile conda,linux -resume \
 
 Verified lossless with zero discrete discrepancies (~2.2× end-to-end speedup on a 16-genome redundant synthetic Linux `x86_64` fixture; see [benchmarks/exact_dedup/README.md](benchmarks/exact_dedup/README.md)).
 
-### Experimental scaling options
+### Additional scaling options
 
 The options below are implemented and tested for workflow execution, but have not yet been biologically benchmarked against `KOfamScan` on large real-world cohorts:
 
@@ -388,7 +388,7 @@ Legacy `-profile awsbatch` (`linux/amd64`, S3, frozen `database.pkl.gz`, `--skip
 </details>
 
 <details>
-<summary>EBI MGnify &amp; GTDB pre-filter parameters (experimental)</summary>
+<summary>EBI MGnify &amp; GTDB pre-filter parameters</summary>
 
 | Parameter | Default | Description |
 | --- | --- | --- |
