@@ -11,13 +11,3 @@ databases/
 *.pyc
 __pycache__/
 *.DS_Store
-codex-transcript-sep19.txt
-20??-??-??_converstations.md
-AGENTS.md
-PLAN.md
-audit.md
-*_review_revised.md
-aws-deployment.md
-docs/v1.1/
-docs/aws_migration/
-schema/
